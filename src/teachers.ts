@@ -1,0 +1,189 @@
+import { randomInt } from "node:crypto";
+import { load } from "cheerio";
+import { CourseError, readPage, teacherQuestionnaire, type TextbookList } from "./courses.ts";
+import { errorDetails } from "./diagnostics.ts";
+import type { HttpsSession } from "./https-session.ts";
+import { eams, setChallengeCookie } from "./login.ts";
+
+const selector = 'form[name="qtnaireEvaForm"]';
+const checkComment = new URL("evaluate!checkedTextEvaluate.action", eams);
+const aiFields = ["aiContent", "aiAuxiliary", "aiAgent"] as const;
+const challengeAttempts = 10;
+
+export interface TeacherEvaluation {
+  teacher: string;
+  course: string;
+  courseCode: string;
+  stars: string;
+  index: number;
+  total: number;
+  prefilled: boolean;
+}
+
+interface Questionnaire extends TeacherEvaluation {
+  id: string;
+  starField: string;
+  indicators: string[];
+  checked: string[];
+  ai: (string | undefined)[];
+  comment: string;
+  nextIndex: string;
+}
+
+export type TeacherProgress = (item: TeacherEvaluation, phase: "checking" | "saving" | "verifying" | "done" | "retained") => void;
+
+export async function completeTeacherEvaluations(
+  session: HttpsSession,
+  signal: AbortSignal,
+  textbooks: TextbookList,
+  loading: (message: string) => void,
+  progress: TeacherProgress,
+  log: (message: string) => void,
+): Promise<number> {
+  if (textbooks.books.some(book => book.evaluationId) || !textbooks.teacherEntry) {
+    throw new CourseError("教材评教全部完成后才能进入教师评教。");
+  }
+  const entry = textbooks.teacherEntry;
+  const { semester } = textbooks;
+  const open = async (index: number, referer: URL) => {
+    const form = new URLSearchParams(entry);
+    form.set("index", String(index));
+    const page = await readPage(session, signal, log, teacherQuestionnaire, referer, "教师问卷", selector, form, challengeAttempts);
+    return readQuestionnaire(page, semester, index);
+  };
+
+  loading("正在进入教师评教");
+  let item = await open(0, textbooks.url);
+  const { total } = item;
+  const ids = new Set<string>();
+  const usedComments = new Set<string>();
+  const choices = new Set(commentChoices());
+  const availableComments = [...choices];
+  if (availableComments.length < total) throw new CourseError("可用的不重复评语数量不足。");
+
+  for (let index = 0; index < total; index++) {
+    signal.throwIfAborted();
+    if (item.total !== total || ids.has(item.id)) throw new CourseError("教师评教清单发生变化。");
+    ids.add(item.id);
+    progress(item, "checking");
+    if (choices.has(item.comment) && !usedComments.has(item.comment) &&
+        item.checked.length === 3 && item.ai.every(answer => answer !== undefined)) {
+      usedComments.add(item.comment);
+      progress(item, "retained");
+      if (index + 1 < total) item = await open(index + 1, teacherQuestionnaire);
+      continue;
+    }
+    const chosen = new Set(item.indicators);
+    while (chosen.size > 3) chosen.delete([...chosen][randomInt(chosen.size)]);
+    const indicators = [...chosen];
+    const ai = aiFields.map(() => String(randomInt(2) === 1));
+    let comment: string | undefined;
+    while (availableComments.length >= total - index) {
+      const [candidate] = availableComments.splice(randomInt(availableComments.length), 1);
+      if (candidate === item.comment || usedComments.has(candidate)) continue;
+      const check = new URLSearchParams({ semesterId: semester, evaText: candidate, evaResultId: item.id });
+      try {
+        const page = await readPage(session, signal, log, checkComment, teacherQuestionnaire, "教师评语查重",
+          "body:not(:has(script))", check, challengeAttempts);
+        const result = page("body").text().trim();
+        if (result === "success") comment = candidate;
+        else if (result !== "failure") throw new CourseError("服务器返回了无法识别的评语查重结果。");
+      } catch (error) {
+        signal.throwIfAborted();
+        throw new CourseError(`${item.teacher} · 评语查重失败。`, { cause: error });
+      }
+      if (comment) break;
+    }
+    if (!comment) throw new CourseError(`${item.teacher} · 找不到通过查重的评语。`);
+
+    const form = new URLSearchParams();
+    aiFields.forEach((field, index) => form.set(field, ai[index]));
+    for (const indicator of indicators) form.append("evaIndex", indicator);
+    form.set("evaText", comment);
+    form.set("semester.id", semester);
+    form.set("evaResult.id", item.id);
+    form.set(item.starField, item.stars);
+    form.set("index", item.nextIndex);
+    form.set("evaIndexIds", indicators.join(","));
+
+    progress(item, "saving");
+    let next: Questionnaire | undefined;
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(70_000)]);
+      const send = () => session.read(teacherQuestionnaire, deadline, teacherQuestionnaire, { ajax: true, form });
+      let response = await send();
+      for (let attempt = 1; attempt <= challengeAttempts && response.status === 202 && response.body.includes("$_ts.nsd"); attempt++) {
+        try {
+          await setChallengeCookie(session, response, deadline);
+        } catch (error) {
+          log(`teachers challenge failure ${errorDetails(error)}`);
+          deadline.throwIfAborted();
+          if (attempt === challengeAttempts) throw error;
+        }
+        response = await send();
+      }
+      progress(item, "verifying");
+      const saved = await open(item.index, teacherQuestionnaire);
+      if (saved.id !== item.id || saved.comment !== comment || saved.stars !== item.stars ||
+          saved.checked.join(",") !== indicators.join(",") || ai.some((answer, index) => answer !== saved.ai[index])) {
+        throw new Error(`Teacher answers did not match after submission (HTTP ${response.status})`);
+      }
+      if (index + 1 < total && response.status === 200) {
+        try {
+          next = readQuestionnaire(load(response.body.toString("utf8")), semester, index + 1);
+        } catch (error) {
+          if (!(error instanceof CourseError)) throw error;
+        }
+      }
+    } catch (error) {
+      throw new CourseError(`无法确认「${item.teacher} · ${item.course}」的提交结果，请先核对该问卷。`, { cause: error });
+    }
+    usedComments.add(comment);
+    progress(item, "done");
+    if (index + 1 < total) item = next ?? await open(index + 1, teacherQuestionnaire);
+  }
+  return total;
+}
+
+function readQuestionnaire(page: ReturnType<typeof load>, semester: string, index: number): Questionnaire {
+  const invalid = () => new CourseError(`第 ${index + 1} 份教师问卷的字段或导航格式无法识别。`);
+  const form = page(selector);
+  const counter = /需评价课程共\s*(\d+)\s*门[，,]\s*当前第\s*(\d+)\s*门/.exec(form.text());
+  const total = Number(counter?.[1]);
+  const hidden = (name: string) => form.find(`input[type="hidden"][name="${name}"]`).val();
+  const id = hidden("evaResult.id");
+  const table = form.find("table.infoTitle2").first();
+  const cells = table.find("tr").eq(1).children("td");
+  const [courseCode, , course, teacher] = cells.map((_, cell) => page(cell).text().replace(/[\p{Cc}\s]+/gu, " ").trim()).get();
+  const star = form.find('input[type="hidden"][id^="starNum_"]');
+  const starId = /^starNum_(\d+)$/.exec(star.attr("id") ?? "")?.[1];
+  const stars = star.val();
+  const next = form.find('input[type="button"][onclick]').toArray()
+    .map(button => /^validate_\(\s*['"](-?\d+)['"]\s*,\s*1\s*\)\s*;?$/.exec(page(button).attr("onclick") ?? "")?.[1])
+    .filter(value => value !== undefined);
+  const options = form.find('input[type="checkbox"][name="evaIndex"]');
+  const indicators = options.map((_, option) => page(option).attr("value") ?? "").get();
+  const checked = options.filter("[checked]").map((_, option) => page(option).attr("value") ?? "").get();
+  const ai = aiFields.map(name => {
+    const options = form.find(`input[type="radio"][name="${name}"]`);
+    if (options.length !== 2 || options.filter('[value="true"]').length !== 1 ||
+        options.filter('[value="false"]').length !== 1 || options.filter("[checked]").length > 1) throw invalid();
+    return options.filter("[checked]").attr("value");
+  });
+  const textarea = form.find('textarea[name="evaText"]');
+  if (form.length !== 1 || form.attr("method")?.toLowerCase() !== "post" || hidden("semester.id") !== semester ||
+      !total || Number(counter?.[2]) !== index + 1 || index >= total || typeof id !== "string" || !/^\d+$/.test(id) ||
+      !courseCode || !course || !teacher || star.length !== 1 || !starId || typeof stars !== "string" || !/^[1-5]$/.test(stars) ||
+      textarea.length !== 1 || indicators.length < 3 || indicators.some(value => !/^\d+$/.test(value)) ||
+      new Set(indicators).size !== indicators.length || next.length !== 1 || next[0] !== String(index + 1)) throw invalid();
+  const comment = textarea.text();
+  return { id, starField: `starNum${starId}`, teacher, course, courseCode, stars, index, total,
+    indicators, checked, ai, comment, prefilled: Boolean(comment.trim()), nextIndex: next[0] };
+}
+
+function commentChoices(): string[] {
+  const topics = ["复习提纲", "课堂例题", "课后练习", "每章的知识小结", "参考阅读资料"];
+  const uses = ["方便期末复习时查找", "便于梳理各章的重点", "便于按自己的节奏回顾", "方便课后核对自己对概念的理解"];
+  const details = ["如果能标出对应章节，会更容易定位。", "也期待看到一两道附带解题思路的例题。", "可以优先补充容易混淆的知识点。", "如有时间，希望附上几条拓展资料的索引。"];
+  return topics.flatMap(topic => uses.flatMap(use => details.map(detail => `希望课程主页能集中整理${topic}，${use}。${detail}`)));
+}

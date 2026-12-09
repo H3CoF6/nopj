@@ -5,6 +5,7 @@ import QRCode from "qrcode";
 import stringWidth from "string-width";
 import type { Course } from "./courses.ts";
 import { LoginError, type EamsProfile, type LoginStatus } from "./login.ts";
+import type { TeacherProgress } from "./teachers.ts";
 
 const output = process.stderr;
 const colors = Boolean(output.isTTY && !process.env.NO_COLOR);
@@ -25,11 +26,11 @@ export class Terminal {
   private qrLines = 0;
   private frame = 0;
   private timer?: NodeJS.Timeout;
+  private teacherStage?: { done: number; total: number };
 
   constructor() {
     output.write(`\n  ${paint(36, "╭─────────────────╮")}\n`);
     output.write(`  ${paint(36, "│")}   ${paint(1, "UESTC EAMS")}    ${paint(36, "│")}\n`);
-    output.write(`  ${paint(36, "│")}  微信扫码登录   ${paint(36, "│")}\n`);
     output.write(`  ${paint(36, "╰─────────────────╯")}\n\n`);
   }
 
@@ -128,6 +129,60 @@ export class Terminal {
     this.showTable(headings, rows, [0, 2, 1, 4, 3, 5]);
   }
 
+  showTextbookAnswers(books: { title: string; answers: { question: string; option: string; score: number }[] }[]): void {
+    this.stopProgress();
+    output.write(`  ${paint(1, "教材问卷预览")}\n`);
+    for (const { title, answers } of books) {
+      output.write(`  ${paint(36, title)}\n`);
+      for (const [index, { question, option, score }] of answers.entries()) {
+        const visible = `${question} · ${option} · ${score} 分`.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ");
+        output.write(`    ${index + 1}. ${visible}\n`);
+      }
+    }
+    output.write("\n");
+  }
+
+  teacherProgress: TeacherProgress = (item, phase) => {
+    if (phase === "checking") {
+      this.stopProgress();
+      if (item.index === 0) {
+        const count = `${item.total} 份课程问卷`;
+        const rule = "─".repeat(stringWidth(` 教师评教  ${count} `));
+        output.write(`  ${paint(36, `╭${rule}╮`)}\n`);
+        output.write(`  ${paint(36, "│")} ${paint(1, "教师评教")}  ${paint(90, count)} ${paint(36, "│")}\n`);
+        output.write(`  ${paint(36, `╰${rule}╯`)}\n\n`);
+      }
+      const number = String(item.index + 1).padStart(String(item.total).length, "0");
+      const stars = "★".repeat(Number(item.stars));
+      const meta = item.prefilled ? "有预填" : "待填写";
+      const heading = `${item.teacher} · ${item.course}`;
+      const width = Math.max(8, (output.columns ?? 80) - 10);
+      for (const line of wrapCell(heading, width)) {
+        output.write(`  ${paint(36, "│")} ${paint(1, line)}\n`);
+      }
+      output.write(`  ${paint(36, "│")} ${paint(96, number)}  ${item.courseCode}  ${paint(33, stars)}  ${paint(90, meta)}\n`);
+      this.teacherStage = { done: item.index, total: item.total };
+    }
+    if (phase === "done" || phase === "retained") {
+      this.stopProgress();
+      const done = item.index + 1;
+      const result = phase === "done" ? "已保存" : "已核对";
+      output.write(`  ${paint(32, "╰─ ✓")} ${result}  ${this.teacherBar(done, item.total, this.teacherBarWidth())}\n\n`);
+      return;
+    }
+    const labels = { checking: "检查评语", saving: "提交问卷", verifying: "核对结果" };
+    this.progress(labels[phase]);
+  };
+
+  private teacherBar(done: number, total: number, cells: number): string {
+    const filled = Math.floor(done * cells / total);
+    return `${paint(32, "━".repeat(filled))}${paint(90, "─".repeat(cells - filled))}  ${done}/${total}`;
+  }
+
+  private teacherBarWidth(): number {
+    return Math.max(4, Math.min(22, (output.columns ?? 80) - 28));
+  }
+
   private showTable(headings: string[], data: string[][], columnPriority: number[]): void {
     const limits = headings.map((heading, col) => Math.max(stringWidth(heading), ...data.map(row => stringWidth(row[col]))));
     const borderWidth = headings.length * 3 + 4;
@@ -170,6 +225,7 @@ export class Terminal {
   private stopProgress(): void {
     clearInterval(this.timer);
     this.timer = undefined;
+    this.teacherStage = undefined;
     this.clearQr();
     if (output.isTTY) output.write("\r\x1b[2K\x1b[0m\x1b[?25h");
   }
@@ -183,6 +239,11 @@ export class Terminal {
   private drawStatus(): void {
     const message = this.status;
     this.frame = (this.frame + 1) % spinner.length;
+    if (this.teacherStage) {
+      const { done, total } = this.teacherStage;
+      output.write(`\r\x1b[2K  ${paint(36, "╰─")} ${paint(96, spinner[this.frame])} ${message}  ${this.teacherBar(done, total, this.teacherBarWidth())}`);
+      return;
+    }
     const available = Math.floor(((output.columns ?? 80) - 6) / 2);
     const visible = message.length <= available ? message : `${message.slice(0, Math.max(0, available - 1))}…`;
     output.write(`\r\x1b[2K  ${paint(36, spinner[this.frame])} ${visible}`);

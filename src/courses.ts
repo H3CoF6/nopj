@@ -24,13 +24,27 @@ interface CourseList {
 
 const index = new URL("evaluate.action", eams);
 const searchPath = new URL("evaluate!search.action", eams).pathname;
-const textbookIndex = new URL("evaluate!textbookEvalIndex.action", eams);
+export const textbookIndex = new URL("evaluate!textbookEvalIndex.action", eams);
+export const textbookQuestionnaire = new URL("evaluate!textbookEval.action", eams);
+export const teacherQuestionnaire = new URL("evaluate!loadQtnaire.action", eams);
 const courseTable = "#evaluateForm table.gridtable";
 const textbookTable = "#qtForm .grid table.gridtable";
 const headings = ["课程序号", "课程名称", "开课院系", "任课教师"];
 const textbookHeadings = ["教材名称", "教材ISBN", "课程名称", "课程代码", "问卷", "操作"];
-const challengeAttempts = 6;
 const cellText = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ").trim();
+
+export interface Textbook {
+  row: string[];
+  evaluationId?: string;
+}
+
+export interface TextbookList {
+  headings: string[];
+  books: Textbook[];
+  semester: string;
+  url: URL;
+  teacherEntry?: URLSearchParams;
+}
 
 export async function loadCourses(
   session: HttpsSession,
@@ -38,16 +52,11 @@ export async function loadCourses(
   progress: (message: string) => void,
   log: (message: string) => void,
 ): Promise<CourseList> {
-  progress("正在打开学生评教");
-  const page = await readPage(session, signal, log, index, home, "评教入口", "#evaluateIndexForm");
-  const form = page("#evaluateIndexForm");
-  const action = form.attr("action");
-  const semester = form.find('input[name="semester.id"]').val();
+  const { action, semester } = await loadEvaluationEntry(session, signal, progress, log);
   const search = action && URL.canParse(action, index) ? new URL(action, index) : undefined;
   if (!search || search.origin !== eams.origin || search.pathname !== searchPath ||
-      search.username || search.password || form.attr("method")?.toLowerCase() !== "post" ||
-      typeof semester !== "string" || !/^\d+$/.test(semester)) {
-    throw new CourseError("评教入口缺少有效的课程查询表单或学期。");
+      search.username || search.password) {
+    throw new CourseError("评教入口缺少有效的课程查询地址。");
   }
 
   progress("正在查询本学期课程");
@@ -80,13 +89,42 @@ export async function loadCourses(
   return { courses, semester, search, canContinue, fiveStarRange };
 }
 
+async function loadEvaluationEntry(
+  session: HttpsSession,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+  log: (message: string) => void,
+) {
+  progress("正在打开学生评教");
+  const page = await readPage(session, signal, log, index, home, "评教入口", "#evaluateIndexForm");
+  const form = page("#evaluateIndexForm");
+  const semester = form.find('input[name="semester.id"]').val();
+  if (form.attr("method")?.toLowerCase() !== "post" || typeof semester !== "string" || !/^\d+$/.test(semester)) {
+    throw new CourseError("评教入口缺少有效的查询表单或学期。");
+  }
+  return { action: form.attr("action"), semester };
+}
+
+export async function resumeTextbooks(
+  session: HttpsSession,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+  log: (message: string) => void,
+): Promise<TextbookList> {
+  const { semester } = await loadEvaluationEntry(session, signal, progress, log);
+  progress("正在读取教材评价");
+  const url = new URL(textbookIndex);
+  url.searchParams.set("semester.id", semester);
+  return loadTextbooks(session, signal, log, url, index, semester);
+}
+
 export async function submitCourseRatings(
   session: HttpsSession,
   signal: AbortSignal,
   list: CourseList,
   progress: (message: string) => void,
   log: (message: string) => void,
-): Promise<{ fiveStars: number; fourStars: number; textbooks: { headings: string[]; rows: string[][] } }> {
+): Promise<{ fiveStars: number; fourStars: number; textbooks: TextbookList }> {
   const { courses, semester, search, canContinue, fiveStarRange } = list;
   if (!canContinue) throw new CourseError("课程评教页面没有提供进入教材评价的入口。");
 
@@ -108,24 +146,64 @@ export async function submitCourseRatings(
   for (const id of evaluationIds) form.append(`starNum${id}`, selected.has(id) ? "5" : "4");
 
   progress("正在发送课程星级并读取教材评价");
-  const page = await readPage(session, signal, log, textbookIndex, search, "进入教材评价", textbookTable, form);
+  const textbooks = await loadTextbooks(session, signal, log, textbookIndex, search, semester, form);
+  return { fiveStars, fourStars: courses.length - fiveStars, textbooks };
+}
+
+export async function loadTextbooks(
+  session: HttpsSession,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  url: URL,
+  referer: URL,
+  semester: string,
+  form?: URLSearchParams,
+): Promise<TextbookList> {
+  const page = await readPage(session, signal, log, url, referer, "教材评价清单", textbookTable, form);
+  if (page('#qtForm input[name="semester.id"]').val() !== semester) {
+    throw new CourseError("教材评价清单的学期与请求不一致。");
+  }
   const table = page(textbookTable).first();
   const columns = table.find("thead tr").first().children("th").map((_, th) => cellText(page(th).text())).get();
   const positions = textbookHeadings.map(heading => columns.indexOf(heading));
   if (positions.includes(-1)) throw new CourseError("EAMS 返回的教材表缺少必需的列。");
 
-  const rows: string[][] = [];
+  const books: Textbook[] = [];
+  const ids = new Set<string>();
   for (const row of table.find("tbody > tr").toArray()) {
     const cells = page(row).children("td");
     if (cells.length === 1 && cells.attr("colspan") === String(columns.length)) continue;
     if (cells.length !== columns.length) throw new CourseError("EAMS 返回的教材表包含无法识别的数据行。");
-    rows.push(positions.map(position => cellText(cells.eq(position).text())));
+    const values = positions.map(position => cellText(cells.eq(position).text()));
+    const action = cells.eq(positions[5]).find("a[href]");
+    if (action.length === 0 && values[5] === "评教完成") {
+      books.push({ row: values });
+      continue;
+    }
+    const href = action.attr("href");
+    const link = href && URL.canParse(href, url) ? new URL(href, url) : undefined;
+    const evaluationId = link?.searchParams.get("evaTextbook.id") ?? "";
+    if (action.length !== 1 || link?.origin !== eams.origin || link.pathname !== textbookQuestionnaire.pathname ||
+        link.username || link.password || link.hash || link.searchParams.size !== 1 ||
+        !/^\d+$/.test(evaluationId) || ids.has(evaluationId)) {
+      throw new CourseError("教材清单含有无法识别或重复的评教入口。");
+    }
+    ids.add(evaluationId);
+    books.push({ row: values, evaluationId });
   }
-  log(`textbooks count ${rows.length}`);
-  return { fiveStars, fourStars: courses.length - fiveStars, textbooks: { headings: textbookHeadings, rows } };
+  log(`textbooks count ${books.length}, pending ${ids.size}`);
+  const entry = page("#qtForm");
+  const action = entry.attr("action");
+  const student = entry.find('input[type="hidden"][name="std.id"]').val();
+  const entryIndex = entry.find('input[type="hidden"][name="index"]').val();
+  const teacherEntry = action && URL.canParse(action, url) && new URL(action, url).href === teacherQuestionnaire.href &&
+    entry.attr("method")?.toLowerCase() === "post" && typeof student === "string" && /^\d+$/.test(student) && entryIndex === "0"
+    ? new URLSearchParams({ "std.id": student, "semester.id": semester, index: entryIndex })
+    : undefined;
+  return { headings: textbookHeadings, books, semester, url, teacherEntry };
 }
 
-async function readPage(
+export async function readPage(
   session: HttpsSession,
   signal: AbortSignal,
   log: (message: string) => void,
@@ -134,6 +212,7 @@ async function readPage(
   stage: string,
   selector: string,
   form?: URLSearchParams,
+  challengeAttempts = 6,
 ) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(40_000)]);
   const options: ReadOptions = { ajax: true, form };

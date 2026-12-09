@@ -30,6 +30,10 @@ const networkSteps = new Map([
   [new URL("evaluate.action", eams).href, "eams.evaluate"],
   [new URL("evaluate!search.action", eams).href, "eams.evaluate-search"],
   [new URL("evaluate!textbookEvalIndex.action", eams).href, "eams.evaluate-textbook-index"],
+  [new URL("evaluate!textbookEval.action", eams).href, "eams.evaluate-textbook"],
+  [new URL("evaluate!finishAnswer.action", eams).href, "eams.evaluate-finish-answer"],
+  [new URL("evaluate!loadQtnaire.action", eams).href, "eams.evaluate-teacher"],
+  [new URL("evaluate!checkedTextEvaluate.action", eams).href, "eams.evaluate-check-comment"],
   [sso + "/authserver/login", "sso.login"],
   [sso + "/authserver/combinedLogin.do", "sso.wechat"],
   [sso + "/authserver/callback", "sso.callback"],
@@ -52,6 +56,7 @@ export async function loginWithWeChat(
   showQr: (image: Buffer) => void,
   log: (message: string) => void = () => {},
   cachedCookies?: CookieJar,
+  cachedOnly = false,
 ): Promise<{ session: HttpsSession; profile?: EamsProfile; resumed?: boolean }> {
   let status: LoginStatus | undefined;
   const createSession = (cookies?: CookieJar) => new HttpsSession(origins, userAgent, ({ url, status: httpStatus }, redirect) => {
@@ -83,6 +88,7 @@ export async function loginWithWeChat(
       log(`session cache rejected ${error instanceof Error ? error.name : "Error"}`);
     }
   }
+  if (cachedOnly) throw new LoginError("本地 EAMS 会话缺失或已失效。");
 
   const session = createSession();
   update("initializing");

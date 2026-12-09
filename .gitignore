@@ -4,3 +4,4 @@ main.mjs
 .eams-session.json
 .eams-session.*.tmp
 login_eams.txt
+.eams-final-*/

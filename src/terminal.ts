@@ -163,15 +163,15 @@ export class Terminal {
       output.write(`  ${paint(36, "│")} ${paint(96, number)}  ${item.courseCode}  ${paint(33, stars)}  ${paint(90, meta)}\n`);
       this.teacherStage = { done: item.index, total: item.total };
     }
-    if (phase === "done" || phase === "retained") {
+    if (phase === "done" || phase === "retained" || phase === "confirmed") {
       this.stopProgress();
       const done = item.index + 1;
-      const result = phase === "done" ? "已保存" : "已核对";
+      const result = phase === "confirmed" ? "已发送确认" : phase === "done" ? "已保存" : "已核对";
       output.write(`  ${paint(32, "╰─ ✓")} ${result}  ${this.teacherBar(done, item.total, this.teacherBarWidth())}\n\n`);
       return;
     }
     const labels = { checking: "检查评语", saving: "提交问卷", verifying: "核对结果" };
-    this.progress(labels[phase]);
+    this.progress(phase === "saving" && item.index + 1 === item.total ? "发送最终确认" : labels[phase]);
   };
 
   private teacherBar(done: number, total: number, cells: number): string {

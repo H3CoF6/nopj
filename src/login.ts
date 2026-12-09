@@ -29,6 +29,7 @@ const networkSteps = new Map([
   [home.href, "eams.home"],
   [new URL("evaluate.action", eams).href, "eams.evaluate"],
   [new URL("evaluate!search.action", eams).href, "eams.evaluate-search"],
+  [new URL("evaluate!save.action.action", eams).href, "eams.evaluate-save"],
   [new URL("evaluate!textbookEvalIndex.action", eams).href, "eams.evaluate-textbook-index"],
   [new URL("evaluate!textbookEval.action", eams).href, "eams.evaluate-textbook"],
   [new URL("evaluate!finishAnswer.action", eams).href, "eams.evaluate-finish-answer"],

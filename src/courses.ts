@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto";
 import { load } from "cheerio";
 import { errorDetails } from "./diagnostics.ts";
-import type { HttpsSession, ReadOptions } from "./https-session.ts";
+import type { HttpsResponse, HttpsSession, ReadOptions } from "./https-session.ts";
 import { eams, home, setChallengeCookie } from "./login.ts";
 
 export interface Course {
@@ -10,6 +10,7 @@ export interface Course {
   name: string;
   department: string;
   teacher: string;
+  rating: string;
 }
 
 export class CourseError extends Error {}
@@ -19,11 +20,14 @@ interface CourseList {
   semester: string;
   search: URL;
   canContinue: boolean;
+  canFinalize: boolean;
+  canCancel: boolean;
   fiveStarRange?: { min: number; max: number };
 }
 
 const index = new URL("evaluate.action", eams);
 const searchPath = new URL("evaluate!search.action", eams).pathname;
+const finalSubmit = new URL("evaluate!save.action.action", eams);
 export const textbookIndex = new URL("evaluate!textbookEvalIndex.action", eams);
 export const textbookQuestionnaire = new URL("evaluate!textbookEval.action", eams);
 export const teacherQuestionnaire = new URL("evaluate!loadQtnaire.action", eams);
@@ -79,14 +83,95 @@ export async function loadCourses(
     const rating = cells.find('input[type="hidden"][id^="starNum_"]');
     const evaluationId = /^starNum_(\d+)$/.exec(rating.attr("id") ?? "")?.[1];
     if (rating.length !== 1 || !evaluationId) throw new CourseError("EAMS 返回的课程记录缺少有效的评教 ID。");
-    courses.push({ evaluationId, code: values[code], name: values[name], department: values[department], teacher: values[teacher] });
+    courses.push({ evaluationId, code: values[code], name: values[name], department: values[department], teacher: values[teacher],
+      rating: rating.attr("value") ?? "" });
   }
   log(`courses count ${courses.length}`);
-  const canContinue = list("#evaluateForm input[type=button]").toArray()
-    .some(button => /^\s*loadQtnaire\(\);?\s*$/.test(list(button).attr("onclick") ?? ""));
+  const evaluationForm = list("#evaluateForm");
+  const controls = evaluationForm.find("input[type=button], button").map((_, button) => list(button).attr("onclick") ?? "").get();
+  const canContinue = controls.some(action => /^\s*loadQtnaire\(\);?\s*$/.test(action));
+  const saveAction = evaluationForm.attr("action");
+  const canFinalize = evaluationForm.attr("method")?.toLowerCase() === "post" && Boolean(saveAction && URL.canParse(saveAction, search) &&
+    new URL(saveAction, search).href === finalSubmit.href && controls.some(handler => /^\s*save\(\s*1\s*\);?\s*$/.test(handler)));
+  const canCancel = controls.some(handler => /^\s*cancel\(\);?\s*$/.test(handler));
   const range = /评价优秀课程\s*[:：]\s*(\d+)\s*[-－–—]\s*(\d+)\s*门五星课程/.exec(cellText(list("body").text()));
   const fiveStarRange = range ? { min: Number(range[1]), max: Number(range[2]) } : undefined;
-  return { courses, semester, search, canContinue, fiveStarRange };
+  return { courses, semester, search, canContinue, canFinalize, canCancel, fiveStarRange };
+}
+
+export async function submitFinalEvaluation(
+  session: HttpsSession,
+  signal: AbortSignal,
+  list: CourseList,
+  capture: (page: "final-submit" | "final-redirect" | "final-status", response: HttpsResponse) => void,
+  log: (message: string) => void,
+): Promise<{ status: number; verified: boolean }> {
+  if (!list.canFinalize || list.canCancel || !list.courses.length) throw new CourseError("EAMS 当前没有开放评教总提交。");
+  const { courses, semester, search, fiveStarRange } = list;
+  const ratings = new Map(courses.map(course => [course.evaluationId, course.rating]));
+  if (ratings.size !== courses.length || [...ratings.values()].some(rating => !/^[1-5]$/.test(rating))) {
+    throw new CourseError("总提交需要有效且完整的课程星级。");
+  }
+  const fiveStars = courses.filter(course => course.rating === "5").length;
+  if (fiveStarRange && (fiveStars < fiveStarRange.min || fiveStars > fiveStarRange.max)) {
+    throw new CourseError(`总提交要求 ${fiveStarRange.min}–${fiveStarRange.max} 门五星；当前有 ${fiveStars} 门。`);
+  }
+  const form = new URLSearchParams({ "semester.id": semester, status: "1" });
+  for (const [id, rating] of ratings) form.append(`starNum${id}`, rating);
+  const referer = new URL(search);
+  referer.searchParams.set("language", "zh");
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+  const send = async () => {
+    try {
+      deadline.throwIfAborted();
+      log("final submit request started");
+      const response = await session.read(finalSubmit, deadline, referer, { ajax: true, form });
+      log(`final submit response HTTP ${response.status}`);
+      return response;
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new CourseError("总提交响应未收到，结果未知，请核对服务端状态。", { cause: error });
+    }
+  };
+  let response = await send();
+  for (let attempt = 0; response.status === 202 && response.body.includes("$_ts.nsd") && attempt < 5; attempt++) {
+    try {
+      await setChallengeCookie(session, response, deadline);
+    } catch (error) {
+      capture("final-submit", response);
+      signal.throwIfAborted();
+      throw new CourseError("总提交遇到瑞数验证，未取得提交结果。", { cause: error });
+    }
+    response = await send();
+  }
+  capture("final-submit", response);
+  const { status } = response;
+  if (status === 302 || status === 303) {
+    const location = response.headers.location;
+    const target = location && URL.canParse(location, response.url) ? new URL(location, response.url) : undefined;
+    if (target?.origin === eams.origin && !target.username && !target.password) {
+      try {
+        const page = await session.read(target, AbortSignal.any([signal, AbortSignal.timeout(15_000)]), response.url, { sameOriginOnly: true });
+        capture("final-redirect", page);
+      } catch (error) {
+        signal.throwIfAborted();
+        log(`final redirect capture failed ${errorDetails(error)}`);
+      }
+    }
+  } else if (status !== 200) {
+    throw new CourseError(`总提交返回 HTTP ${status}，请核对留档。`);
+  }
+  try {
+    const page = await readPage(session, signal, log, search, index, "总提交状态", "#evaluateForm",
+      new URLSearchParams({ "semester.id": semester }), 6, result => capture("final-status", result));
+    const controls = page("#evaluateForm input[type=button], #evaluateForm button");
+    const verified = controls.toArray().some(button => /^\s*cancel\(\);?\s*$/.test(page(button).attr("onclick") ?? ""));
+    return { status, verified };
+  } catch (error) {
+    signal.throwIfAborted();
+    log(`final status verification failed ${errorDetails(error)}`);
+    return { status, verified: false };
+  }
 }
 
 async function loadEvaluationEntry(
@@ -213,6 +298,7 @@ export async function readPage(
   selector: string,
   form?: URLSearchParams,
   challengeAttempts = 6,
+  capture?: (response: HttpsResponse) => void,
 ) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(40_000)]);
   const options: ReadOptions = { ajax: true, form };
@@ -245,6 +331,7 @@ export async function readPage(
     }
     ({ response, html } = await request());
   }
+  capture?.(response);
   if ((response.status >= 300 && response.status < 400) || response.url.pathname !== url.pathname) {
     throw new CourseError(`${stage}被重定向，EAMS 会话可能已失效，请重新登录。`);
   }

@@ -2,7 +2,7 @@ import jpeg from "jpeg-js";
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import QRCode from "qrcode";
-import { LoginError, type LoginStatus } from "./login.ts";
+import { LoginError, type EamsProfile, type LoginStatus } from "./login.ts";
 
 const output = process.stderr;
 const colors = Boolean(output.isTTY && !process.env.NO_COLOR);
@@ -88,11 +88,16 @@ export class Terminal {
     this.qrLines = lines.length;
   }
 
-  finish(message: string, success: boolean): void {
+  finish(message: string, success: boolean, profile?: EamsProfile): void {
     clearInterval(this.timer);
     this.clearQr();
     if (output.isTTY) output.write("\r\x1b[2K\x1b[0m\x1b[?25h");
-    output.write(`  ${paint(success ? 32 : 31, success ? "✓" : "×")} ${message}\n\n`);
+    output.write(`  ${paint(success ? 32 : 31, success ? "✓" : "×")} ${message}\n`);
+    if (profile) {
+      output.write(`  ${paint(36, "├─")} ${paint(90, "姓名")}  ${paint(1, profile.name)}\n`);
+      output.write(`  ${paint(36, "╰─")} ${paint(90, "学号")}  ${profile.maskedStudentId}\n`);
+    }
+    output.write("\n");
   }
 
   private clearQr(): void {

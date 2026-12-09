@@ -34,6 +34,11 @@ const networkSteps = new Map([
 
 export type LoginStatus = "initializing" | "loading-qr" | "waiting" | "scanned" | "canceled" | "returning";
 
+export interface EamsProfile {
+  name: string;
+  maskedStudentId: string;
+}
+
 export class LoginError extends Error {}
 
 export async function loginWithWeChat(
@@ -41,7 +46,7 @@ export async function loginWithWeChat(
   report: (status: LoginStatus) => void,
   showQr: (image: Buffer) => void,
   log: (message: string) => void = () => {},
-): Promise<{ cookieHeader: string }> {
+): Promise<{ cookieHeader: string; profile?: EamsProfile }> {
   let status: LoginStatus | undefined;
   const session = new HttpsSession(origins, userAgent, ({ url, status: httpStatus }, redirect) => {
     const step = networkStep(url);
@@ -159,22 +164,32 @@ export async function loginWithWeChat(
     }
 
     let page = landing.url.pathname === home.pathname ? landing : await session.read(home, returnSignal, landing.url);
-    const isLoggedIn = (response: HttpsResponse) => response.url.origin === eams.origin
-      && response.url.pathname === home.pathname
-      && response.status === 200
-      && load(response.body.toString("utf8"))('a[href^="/eams/logout.action"]').length > 0;
-    if (!isLoggedIn(page) && page.url.origin === eams.origin && page.body.includes("$_ts.nsd")) {
+    let $ = readLoggedInHome(page);
+    if (!$ && page.url.origin === eams.origin && page.body.includes("$_ts.nsd")) {
       await setChallengeCookie(session, page, returnSignal);
       page = await session.read(home, returnSignal, page.url);
+      $ = readLoggedInHome(page);
     }
-    if (!isLoggedIn(page)) throw new LoginError("已返回 EAMS，但未找到已登录首页。");
+    if (!$) throw new LoginError("已返回 EAMS，但未找到已登录首页。");
 
     const cookies = session.cookies.getCookiesSync(home.href);
     if (!cookies.some(cookie => cookie.key === "JSESSIONID" && cookie.value)) {
       throw new LoginError("EAMS 没有返回会话 Cookie。");
     }
-    return { cookieHeader: cookies.map(cookie => cookie.cookieString()).join("; ") };
+    const account = $('a[href="/eams/security/my.action"]').first().text().trim();
+    const match = /^([\p{L}\p{M} .·・'’\-]+?)\s*[(（]\s*(\d+)\s*[)）]$/u.exec(account);
+    const profile = match && {
+      name: match[1],
+      maskedStudentId: match[2].length > 4 ? `${match[2].slice(0, 2)}***${match[2].slice(-2)}` : "***",
+    };
+    return { cookieHeader: cookies.map(cookie => cookie.cookieString()).join("; "), profile: profile ?? undefined };
   });
+}
+
+function readLoggedInHome(response: HttpsResponse) {
+  if (response.url.origin !== eams.origin || response.url.pathname !== home.pathname || response.status !== 200) return;
+  const $ = load(response.body.toString("utf8"));
+  if ($('a[href^="/eams/logout.action"]').length) return $;
 }
 
 function networkStep(url: URL): string | undefined {

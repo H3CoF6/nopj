@@ -33,9 +33,11 @@ async function main(): Promise<void> {
   process.on("SIGINT", cancel);
   process.on("SIGTERM", cancel);
   try {
-    await loginWithWeChat(controller.signal, status => terminal.update(status), image => terminal.showQr(image), log);
+    const { profile } = await loginWithWeChat(
+      controller.signal, status => terminal.update(status), image => terminal.showQr(image), log,
+    );
     log("result success");
-    terminal.finish("EAMS 登录成功，已取得会话 Cookie。", true);
+    terminal.finish("EAMS 登录成功", true, profile);
   } catch (error) {
     const interrupted = controller.signal.aborted;
     log(`result ${interrupted ? "canceled" : "failed"}`);

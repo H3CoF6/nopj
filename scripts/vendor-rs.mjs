@@ -1,6 +1,14 @@
 import { build } from 'esbuild';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+
+// Upstream reads task.parent.isReset without checking for a missing parent;
+// some EAMS challenge scripts make the dynamic task a root, which crashed.
+const nullParentPatch = {
+  broken: '      if (!task2) debugger;\n      while (task2.isReset === 0',
+  fixed: '      while (task2 && task2.isReset === 0',
+};
 
 const reference = path.resolve(process.argv[2] ?? '../rs-reverse');
 const resolveReference = createRequire(path.join(reference, 'package.json'));
@@ -30,6 +38,13 @@ await build({
       b.onLoad({ filter: /[\\/]utils[\\/]paths\.js$/ }, () => ({
         contents: 'module.exports = { exampleResolve() { throw new Error("Live challenge required"); } };', loader: 'js',
       }));
+      b.onEnd(async result => {
+        if (result.errors.length) return;
+        const file = path.join(root, 'vendor/rs-core.cjs');
+        const source = await readFile(file, 'utf8');
+        if (!source.includes(nullParentPatch.broken)) return;
+        await writeFile(file, source.replace(nullParentPatch.broken, nullParentPatch.fixed));
+      });
     },
   }],
 });

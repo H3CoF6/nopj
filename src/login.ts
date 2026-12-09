@@ -12,6 +12,7 @@ const origins = new Set([eams.origin, sso, qrOrigin, pollOrigin]);
 export const home = new URL("home.action", eams);
 const navigationTimeout = 40_000;
 const confirmationTimeout = 5 * 60_000;
+const challengeAttempts = 6;
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 const solveChallenge = createRequire(import.meta.url)("./vendor/rs-core.cjs") as (input: {
   url: string;
@@ -86,10 +87,20 @@ export async function loginWithWeChat(
   update("initializing");
   const entry = await runStep("open-entry", "无法从 EAMS 打开统一身份认证，请检查网络和学校站点。", log, async () => {
     const entrySignal = deadline(navigationTimeout);
-    const page = await session.read(new URL("/eams", eams), entrySignal);
-    if (page.status !== 202) return page;
-    await setChallengeCookie(session, page, entrySignal);
-    return session.read(page.url, entrySignal, page.url);
+    const entryUrl = new URL("/eams", eams);
+    let page = await session.read(entryUrl, entrySignal);
+    for (let attempt = 1; page.status === 202; attempt++) {
+      if (attempt > challengeAttempts) throw new LoginError("EAMS 瑞数验证多次求解失败，请稍后重试。");
+      try {
+        await setChallengeCookie(session, page, entrySignal);
+        page = await session.read(page.url, entrySignal, page.url);
+      } catch (error) {
+        if (entrySignal.aborted) throw error;
+        log(`challenge retry eams.entry ${attempt} ${error instanceof Error ? error.name : "Error"}`);
+        page = await session.read(entryUrl, entrySignal);
+      }
+    }
+    return page;
   });
 
   update("loading-qr");
@@ -258,15 +269,20 @@ export async function setChallengeCookie(session: HttpsSession, page: HttpsRespo
   const script = await session.read(scriptUrl, signal);
   expectSuccess(script, "EAMS 验证脚本");
   if (script.url.origin !== eams.origin) throw new LoginError("EAMS 返回了无效的验证脚本地址。");
-  const { name, value } = solveChallenge({
-    url: page.url.href,
-    code: script.body.toString("utf8"),
-    nsd,
-    cd: JSON.parse(encodedCd),
-    metaContent: $("meta[r=m]").toArray().map(element => $(element).attr("content") ?? ""),
-    fingerprint: { "window.navigator.userAgent": userAgent, "window.navigator.platform": "Win32" },
-  });
-  session.cookies.setCookieSync(`${name}=${value}; Path=/; Secure`, page.url.href);
+  let cookie: { name: string; value: string };
+  try {
+    cookie = solveChallenge({
+      url: page.url.href,
+      code: script.body.toString("utf8"),
+      nsd,
+      cd: JSON.parse(encodedCd),
+      metaContent: $("meta[r=m]").toArray().map(element => $(element).attr("content") ?? ""),
+      fingerprint: { "window.navigator.userAgent": userAgent, "window.navigator.platform": "Win32" },
+    });
+  } catch (error) {
+    throw new LoginError("EAMS 瑞数验证求解失败，请稍后重试。", { cause: error });
+  }
+  session.cookies.setCookieSync(`${cookie.name}=${cookie.value}; Path=/; Secure`, page.url.href);
 }
 
 function expectSuccess(response: HttpsResponse, service: string): void {

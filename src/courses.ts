@@ -17,6 +17,7 @@ const index = new URL("evaluate.action", eams);
 const searchPath = new URL("evaluate!search.action", eams).pathname;
 const courseTable = "#evaluateForm table.gridtable";
 const headings = ["课程序号", "课程名称", "开课院系", "任课教师"];
+const challengeAttempts = 6;
 const cellText = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ").trim();
 
 export async function loadCourses(
@@ -75,22 +76,23 @@ export async function loadCourses(
       }
     };
     let { response, html } = await request();
-    if (response.url.pathname === url.pathname && !html(selector).length && response.body.includes("$_ts.nsd")) {
-      log(`courses challenge ${url.pathname}`);
+    for (let attempt = 1; response.url.pathname === url.pathname && !html(selector).length && response.body.includes("$_ts.nsd"); attempt++) {
+      log(`courses challenge ${url.pathname} attempt ${attempt}`);
+      if (attempt > challengeAttempts) throw new CourseError(`${stage}更新验证 Cookie 后仍被瑞数拦截，请稍后重试。`);
       try {
         await setChallengeCookie(session, response, deadline);
       } catch (error) {
         if (signal.aborted) throw error;
         log(`courses challenge failure ${url.pathname} ${errorDetails(error)}`);
-        throw new CourseError(deadline.aborted
-          ? `${stage}处理验证页面超时，请稍后重试。`
-          : `${stage}遇到瑞数拦截，处理验证页面时发生异常。`, { cause: error });
+        if (attempt >= challengeAttempts || deadline.aborted) {
+          throw new CourseError(deadline.aborted
+            ? `${stage}处理验证页面超时，请稍后重试。`
+            : `${stage}遇到瑞数拦截，验证求解多次失败，请稍后重试。`, { cause: error });
+        }
+        ({ response, html } = await request());
+        continue;
       }
       ({ response, html } = await request());
-      if (!html(selector).length && response.body.includes("$_ts.nsd")) {
-        log(`courses challenge repeated ${url.pathname}`);
-        throw new CourseError(`${stage}更新验证 Cookie 后仍被瑞数拦截。`);
-      }
     }
     if ((response.status >= 300 && response.status < 400) || response.url.pathname !== url.pathname) {
       throw new CourseError(`${stage}被重定向，EAMS 会话可能已失效，请重新登录。`);

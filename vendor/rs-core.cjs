@@ -522,8 +522,7 @@ var require_runTask = __commonJS({
     }
     function getParentSubTask(task2, loopRes) {
       const subTask = [];
-      if (!task2) debugger;
-      while (task2.isReset === 0 && task2.key !== "0-0") {
+      while (task2 && task2.isReset === 0 && task2.key !== "0-0") {
         subTask.push(["window", "args", ...task2.child_one.slice(2).map((it) => taskFactory(it))]);
         task2 = task2.parent;
       }

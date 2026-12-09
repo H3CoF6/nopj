@@ -19,7 +19,7 @@ export class HttpsSession {
   constructor(
     private readonly origins: ReadonlySet<string>,
     private readonly userAgent: string,
-    private readonly log: (url: URL, status: number) => void,
+    private readonly log: (response: HttpsResponse, redirect?: URL) => void,
   ) {}
 
   async read(url: URL, signal: AbortSignal, referer?: URL): Promise<HttpsResponse> {
@@ -29,13 +29,14 @@ export class HttpsSession {
       }
       const response = await this.request(url, signal, referer);
       const { status, headers } = response;
-      this.log(url, status);
       for (const cookie of headers["set-cookie"] ?? []) {
         this.cookies.setCookieSync(cookie, url.href, { ignoreError: true });
       }
-      if (!redirectStatuses.has(status) || !headers.location) return response;
+      const redirect = redirectStatuses.has(status) && headers.location ? new URL(headers.location, url) : undefined;
+      this.log(response, redirect);
+      if (!redirect) return response;
       referer ??= url;
-      url = new URL(headers.location, url);
+      url = redirect;
     }
     throw new Error("Too many HTTPS redirects");
   }

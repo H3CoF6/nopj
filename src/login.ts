@@ -42,13 +42,14 @@ export async function loginWithWeChat(
   showQr: (image: Buffer) => void,
   log: (message: string) => void = () => {},
 ): Promise<{ cookieHeader: string }> {
-  const session = new HttpsSession(origins, userAgent, (url, status) => {
-    const step = url.origin === qrOrigin && url.pathname.startsWith("/connect/qrcode/")
-      ? "wechat.image"
-      : networkSteps.get(url.origin + url.pathname);
-    if (step) log(`http ${step} ${status}`);
-  });
   let status: LoginStatus | undefined;
+  const session = new HttpsSession(origins, userAgent, ({ url, status: httpStatus }, redirect) => {
+    const step = networkStep(url);
+    if (!step && status !== "returning") return;
+    const target = redirect ? ` -> ${networkStep(redirect) ?? otherRoute(redirect)}` : "";
+    const ticket = redirect?.origin === eams.origin && redirect.searchParams.has("ticket") ? " ticket=present" : "";
+    log(`http ${step ?? otherRoute(url)} ${httpStatus}${target}${ticket}`);
+  });
   const update = (next: LoginStatus) => {
     if (status === next) return;
     status = next;
@@ -79,6 +80,11 @@ export async function loginWithWeChat(
       if (wechat.origin !== sso || wechat.pathname !== "/authserver/combinedLogin.do") {
         throw new LoginError("统一身份认证返回了无效的微信登录入口。");
       }
+      const service = entry.url.searchParams.get("service");
+      if (service !== eams.href && service !== home.href) {
+        throw new LoginError("统一身份认证页面缺少有效的 EAMS 回跳地址。");
+      }
+      wechat.searchParams.set("success", service);
       qr = await session.read(wechat, qrSignal, entry.url);
     }
     expectSuccess(qr, "微信登录页面");
@@ -169,6 +175,19 @@ export async function loginWithWeChat(
     }
     return { cookieHeader: cookies.map(cookie => cookie.cookieString()).join("; ") };
   });
+}
+
+function networkStep(url: URL): string | undefined {
+  return url.origin === qrOrigin && url.pathname.startsWith("/connect/qrcode/")
+    ? "wechat.image"
+    : networkSteps.get(url.origin + url.pathname);
+}
+
+function otherRoute(url: URL): string {
+  if (url.origin === sso) return "sso.other";
+  if (url.origin === eams.origin) return "eams.other";
+  if (url.origin === qrOrigin || url.origin === pollOrigin) return "wechat.other";
+  return "external";
 }
 
 async function setChallengeCookie(session: HttpsSession, page: HttpsResponse, signal: AbortSignal): Promise<void> {

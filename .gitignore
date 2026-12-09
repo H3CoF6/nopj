@@ -1,4 +1,6 @@
 node_modules/
 main.mjs
 .eams-debug.log
+.eams-session.json
+.eams-session.*.tmp
 login_eams.txt

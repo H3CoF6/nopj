@@ -1,14 +1,15 @@
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { load } from "cheerio";
+import type { CookieJar } from "tough-cookie";
 import { HttpsSession, type HttpsResponse } from "./https-session.ts";
 
-const eams = new URL("https://eams.uestc.edu.cn/eams/");
+export const eams = new URL("https://eams.uestc.edu.cn/eams/");
 const sso = "https://idas.uestc.edu.cn";
 const qrOrigin = "https://open.weixin.qq.com";
 const pollOrigin = "https://lp.open.weixin.qq.com";
 const origins = new Set([eams.origin, sso, qrOrigin, pollOrigin]);
-const home = new URL("home.action", eams);
+export const home = new URL("home.action", eams);
 const navigationTimeout = 40_000;
 const confirmationTimeout = 5 * 60_000;
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -25,6 +26,8 @@ const networkSteps = new Map([
   [eams.origin + "/eams", "eams.entry"],
   [eams.href, "eams.entry"],
   [home.href, "eams.home"],
+  [new URL("evaluate.action", eams).href, "eams.evaluate"],
+  [new URL("evaluate!search.action", eams).href, "eams.evaluate-search"],
   [sso + "/authserver/login", "sso.login"],
   [sso + "/authserver/combinedLogin.do", "sso.wechat"],
   [sso + "/authserver/callback", "sso.callback"],
@@ -32,7 +35,7 @@ const networkSteps = new Map([
   [pollOrigin + "/connect/l/qrconnect", "wechat.poll"],
 ]);
 
-export type LoginStatus = "initializing" | "loading-qr" | "waiting" | "scanned" | "canceled" | "returning";
+export type LoginStatus = "initializing" | "restoring" | "loading-qr" | "waiting" | "scanned" | "canceled" | "returning";
 
 export interface EamsProfile {
   name: string;
@@ -46,15 +49,16 @@ export async function loginWithWeChat(
   report: (status: LoginStatus) => void,
   showQr: (image: Buffer) => void,
   log: (message: string) => void = () => {},
-): Promise<{ cookieHeader: string; profile?: EamsProfile }> {
+  cachedCookies?: CookieJar,
+): Promise<{ session: HttpsSession; profile?: EamsProfile; resumed?: boolean }> {
   let status: LoginStatus | undefined;
-  const session = new HttpsSession(origins, userAgent, ({ url, status: httpStatus }, redirect) => {
+  const createSession = (cookies?: CookieJar) => new HttpsSession(origins, userAgent, ({ url, status: httpStatus }, redirect) => {
     const step = networkStep(url);
     if (!step && status !== "returning") return;
     const target = redirect ? ` -> ${networkStep(redirect) ?? otherRoute(redirect)}` : "";
     const ticket = redirect?.origin === eams.origin && redirect.searchParams.has("ticket") ? " ticket=present" : "";
     log(`http ${step ?? otherRoute(url)} ${httpStatus}${target}${ticket}`);
-  });
+  }, cookies);
   const update = (next: LoginStatus) => {
     if (status === next) return;
     status = next;
@@ -63,6 +67,22 @@ export async function loginWithWeChat(
   };
   const deadline = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
+  if (cachedCookies && hasSessionCookie(cachedCookies)) {
+    update("restoring");
+    const cachedSession = createSession(cachedCookies);
+    try {
+      const resumeSignal = deadline(navigationTimeout);
+      const page = await cachedSession.read(home, resumeSignal, undefined, { sameOriginOnly: true });
+      const profile = await verifyHome(cachedSession, page, resumeSignal);
+      log("session cache accepted");
+      return { session: cachedSession, profile, resumed: true };
+    } catch (error) {
+      signal.throwIfAborted();
+      log(`session cache rejected ${error instanceof Error ? error.name : "Error"}`);
+    }
+  }
+
+  const session = createSession();
   update("initializing");
   const entry = await runStep("open-entry", "无法从 EAMS 打开统一身份认证，请检查网络和学校站点。", log, async () => {
     const entrySignal = deadline(navigationTimeout);
@@ -157,7 +177,11 @@ export async function loginWithWeChat(
   callback.searchParams.set("code", code);
   return runStep("verify-home", "微信已确认，但 SSO 未能返回 EAMS 首页。", log, async () => {
     const returnSignal = deadline(navigationTimeout);
-    const landing = await session.read(callback, returnSignal, qr.url);
+    let landing = await session.read(callback, returnSignal, qr.url);
+    if (landing.status === 202 && landing.url.origin === eams.origin && landing.body.includes("$_ts.nsd")) {
+      await setChallengeCookie(session, landing, returnSignal);
+      landing = await session.read(landing.url, returnSignal, landing.url);
+    }
     if (landing.url.origin === sso) {
       const $ = load(landing.body.toString("utf8"));
       $("script, style, template, noscript, [hidden]").remove();
@@ -175,27 +199,32 @@ export async function loginWithWeChat(
       throw new LoginError("微信已确认，但 SSO 未能返回 EAMS 首页。");
     }
 
-    let page = landing.url.pathname === home.pathname ? landing : await session.read(home, returnSignal, landing.url);
-    let $ = readLoggedInHome(page);
-    if (!$ && page.url.origin === eams.origin && page.body.includes("$_ts.nsd")) {
-      await setChallengeCookie(session, page, returnSignal);
-      page = await session.read(home, returnSignal, page.url);
-      $ = readLoggedInHome(page);
-    }
-    if (!$) throw new LoginError("已返回 EAMS，但未找到已登录首页。");
+    const page = landing.url.pathname === home.pathname ? landing : await session.read(home, returnSignal, landing.url);
+    return { session, profile: await verifyHome(session, page, returnSignal) };
+  });
+}
 
-    const cookies = session.cookies.getCookiesSync(home.href);
-    if (!cookies.some(cookie => cookie.key === "JSESSIONID" && cookie.value)) {
-      throw new LoginError("EAMS 没有返回会话 Cookie。");
-    }
-    const account = $('a[href="/eams/security/my.action"]').first().text().trim();
-    const match = /^([\p{L}\p{M} .·・'’\-]+?)\s*[(（]\s*(\d+)\s*[)）]$/u.exec(account);
-    const profile = match && {
+function hasSessionCookie(cookies: CookieJar): boolean {
+  return cookies.getCookiesSync(home.href).some(cookie => cookie.key === "JSESSIONID" && Boolean(cookie.value));
+}
+
+async function verifyHome(session: HttpsSession, page: HttpsResponse, signal: AbortSignal): Promise<EamsProfile | undefined> {
+  let $ = readLoggedInHome(page);
+  if (!$ && page.url.origin === eams.origin && page.body.includes("$_ts.nsd")) {
+    await setChallengeCookie(session, page, signal);
+    page = await session.read(home, signal, page.url, { sameOriginOnly: true });
+    $ = readLoggedInHome(page);
+  }
+  if (!$) throw new LoginError("已返回 EAMS，但未找到已登录首页。");
+  if (!hasSessionCookie(session.cookies)) throw new LoginError("EAMS 没有返回会话 Cookie。");
+  const account = $('a[href="/eams/security/my.action"]').first().text().trim();
+  const match = /^([\p{L}\p{M} .·・'’\-]+?)\s*[(（]\s*(\d+)\s*[)）]$/u.exec(account);
+  if (match) {
+    return {
       name: match[1],
       maskedStudentId: match[2].length > 4 ? `${match[2].slice(0, 2)}***${match[2].slice(-2)}` : "***",
     };
-    return { cookieHeader: cookies.map(cookie => cookie.cookieString()).join("; "), profile: profile ?? undefined };
-  });
+  }
 }
 
 function readLoggedInHome(response: HttpsResponse) {
@@ -217,7 +246,7 @@ function otherRoute(url: URL): string {
   return "external";
 }
 
-async function setChallengeCookie(session: HttpsSession, page: HttpsResponse, signal: AbortSignal): Promise<void> {
+export async function setChallengeCookie(session: HttpsSession, page: HttpsResponse, signal: AbortSignal): Promise<void> {
   const $ = load(page.body.toString("utf8"));
   const params = $("script:not([src])").toArray().map(element => $(element).text()).join("\n");
   const nsd = Number(/\$_ts\.nsd\s*=\s*(\d+)/.exec(params)?.[1]);

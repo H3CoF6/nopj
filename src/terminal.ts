@@ -2,6 +2,8 @@ import jpeg from "jpeg-js";
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import QRCode from "qrcode";
+import stringWidth from "string-width";
+import type { Course } from "./courses.ts";
 import { LoginError, type EamsProfile, type LoginStatus } from "./login.ts";
 
 const output = process.stderr;
@@ -9,6 +11,7 @@ const colors = Boolean(output.isTTY && !process.env.NO_COLOR);
 const paint = (code: number, value: string) => colors ? `\x1b[${code}m${value}\x1b[0m` : value;
 const text: Record<LoginStatus, string> = {
   initializing: "正在打开 EAMS 和统一身份认证",
+  restoring: "正在验证本地登录会话",
   "loading-qr": "正在加载微信二维码",
   waiting: "请用微信扫一扫",
   scanned: "已扫码 · 请在手机上确认",
@@ -18,7 +21,7 @@ const text: Record<LoginStatus, string> = {
 const spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export class Terminal {
-  private status: LoginStatus = "initializing";
+  private status = text.initializing;
   private qrLines = 0;
   private frame = 0;
   private timer?: NodeJS.Timeout;
@@ -28,19 +31,23 @@ export class Terminal {
     output.write(`  ${paint(36, "│")}   ${paint(1, "UESTC EAMS")}    ${paint(36, "│")}\n`);
     output.write(`  ${paint(36, "│")}  微信扫码登录   ${paint(36, "│")}\n`);
     output.write(`  ${paint(36, "╰─────────────────╯")}\n\n`);
-    if (output.isTTY) {
-      output.write("\x1b[?25l");
-      this.timer = setInterval(() => this.drawStatus(), 90);
-    }
   }
 
   update(status: LoginStatus): void {
-    this.status = status;
     if (status === "returning") this.clearQr();
+    this.progress(text[status]);
+  }
+
+  progress(message: string): void {
+    this.status = message;
     if (output.isTTY) {
+      if (!this.timer) {
+        output.write("\x1b[?25l");
+        this.timer = setInterval(() => this.drawStatus(), 90);
+      }
       this.drawStatus();
     } else {
-      output.write(`  · ${text[status]}\n`);
+      output.write(`  · ${message}\n`);
     }
   }
 
@@ -89,15 +96,67 @@ export class Terminal {
   }
 
   finish(message: string, success: boolean, profile?: EamsProfile): void {
-    clearInterval(this.timer);
-    this.clearQr();
-    if (output.isTTY) output.write("\r\x1b[2K\x1b[0m\x1b[?25h");
+    this.stopProgress();
     output.write(`  ${paint(success ? 32 : 31, success ? "✓" : "×")} ${message}\n`);
     if (profile) {
       output.write(`  ${paint(36, "├─")} ${paint(90, "姓名")}  ${paint(1, profile.name)}\n`);
       output.write(`  ${paint(36, "╰─")} ${paint(90, "学号")}  ${profile.maskedStudentId}\n`);
     }
     output.write("\n");
+  }
+
+  showCourses(courses: Course[]): void {
+    this.stopProgress();
+    output.write(`  ${paint(1, "本学期评教课程")}  ${paint(90, `${courses.length} 条记录`)}\n`);
+    if (!courses.length) {
+      output.write("  暂无评教课程。\n\n");
+      return;
+    }
+
+    const headings = ["课程序号", "课程名称", "开课院系", "任课教师"];
+    const data = courses.map(({ code, name, department, teacher }) => [code, name, department || "—", teacher || "—"]);
+    const limits = headings.map((heading, col) => Math.max(stringWidth(heading), ...data.map(row => stringWidth(row[col]))));
+    const budget = Math.max(16, Math.min(104, output.columns ?? 80) - 16);
+    const widths = headings.map(heading => Math.min(stringWidth(heading), Math.floor(budget / headings.length)));
+    let remaining = budget - widths.reduce((sum, width) => sum + width, 0);
+    while (remaining > 0 && widths.some((width, col) => width < limits[col])) {
+      for (const col of [1, 2, 0, 3]) {
+        if (remaining > 0 && widths[col] < limits[col]) {
+          widths[col]++;
+          remaining--;
+        }
+      }
+    }
+
+    const border = (left: string, middle: string, right: string) =>
+      output.write(`  ${paint(36, left + widths.map(width => "─".repeat(width + 2)).join(middle) + right)}\n`);
+    const rule = paint(36, "│");
+    const renderRow = (row: string[], header = false) => {
+      const cells = row.map((value, col) => wrapCell(value, widths[col]));
+      const height = Math.max(...cells.map(lines => lines.length));
+      for (let line = 0; line < height; line++) {
+        const parts = cells.map((lines, col) => {
+          const content = lines[line] ?? "";
+          const visible = header ? paint(96, content) : col === 0 ? paint(36, content) : content;
+          return ` ${visible}${" ".repeat(widths[col] - stringWidth(content))} `;
+        });
+        output.write(`  ${rule}${parts.join(rule)}${rule}\n`);
+      }
+    };
+
+    border("╭", "┬", "╮");
+    renderRow(headings, true);
+    border("├", "┼", "┤");
+    for (const row of data) renderRow(row);
+    border("╰", "┴", "╯");
+    output.write("\n");
+  }
+
+  private stopProgress(): void {
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.clearQr();
+    if (output.isTTY) output.write("\r\x1b[2K\x1b[0m\x1b[?25h");
   }
 
   private clearQr(): void {
@@ -107,10 +166,31 @@ export class Terminal {
   }
 
   private drawStatus(): void {
-    const message = text[this.status];
+    const message = this.status;
     this.frame = (this.frame + 1) % spinner.length;
     const available = Math.floor(((output.columns ?? 80) - 6) / 2);
     const visible = message.length <= available ? message : `${message.slice(0, Math.max(0, available - 1))}…`;
     output.write(`\r\x1b[2K  ${paint(36, spinner[this.frame])} ${visible}`);
   }
+}
+
+const graphemes = new Intl.Segmenter("zh", { granularity: "grapheme" });
+
+function wrapCell(value: string, width: number): string[] {
+  const lines = [];
+  let line = "";
+  let used = 0;
+  for (const { segment } of graphemes.segment(value)) {
+    const size = stringWidth(segment);
+    if (used + size > width && line) {
+      lines.push(line.trimEnd());
+      line = "";
+      used = 0;
+    }
+    if (!line && segment === " ") continue;
+    line += segment;
+    used += size;
+  }
+  lines.push(line.trimEnd());
+  return lines;
 }

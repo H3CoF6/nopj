@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { chromium, type Browser, type Page, type Request, type Response } from "playwright";
+import { chromium, type Browser, type Frame, type Page, type Request, type Response } from "playwright";
 
 const eams = new URL("https://eams.uestc.edu.cn/eams/");
 const sso = "https://idas.uestc.edu.cn";
@@ -28,8 +28,12 @@ export type LoginStatus = "initializing" | "loading-qr" | "waiting" | "scanned" 
 export class LoginError extends Error {}
 
 export async function launchBrowser(): Promise<Browser> {
+  const options = {
+    timeout: 20_000,
+    args: ["--disable-blink-features=AutomationControlled"],
+  };
   try {
-    return await chromium.launch({ timeout: 20_000 });
+    return await chromium.launch(options);
   } catch (error) {
     if (!(error instanceof Error) || !error.message.includes("Executable doesn't exist")) {
       throw new LoginError("无法启动 Chromium，请检查浏览器安装。");
@@ -38,7 +42,7 @@ export async function launchBrowser(): Promise<Browser> {
 
   for (const channel of ["msedge", "chrome"]) {
     try {
-      return await chromium.launch({ channel, timeout: 20_000 });
+      return await chromium.launch({ ...options, channel });
     } catch {
       // Try the next installed Chromium channel.
     }
@@ -47,8 +51,18 @@ export async function launchBrowser(): Promise<Browser> {
 }
 
 export async function createLoginPage(browser: Browser): Promise<Page> {
+  // Keep the installed browser's platform and version in the UA. The EAMS
+  // entry challenge rejects the headless/automation browser markers.
+  const probe = await browser.newPage();
+  let userAgent: string;
+  try {
+    userAgent = (await probe.evaluate(() => navigator.userAgent)).replace("HeadlessChrome/", "Chrome/");
+  } finally {
+    await probe.context().close();
+  }
   const viewport = viewportOptions[randomInt(viewportOptions.length)];
   const context = await browser.newContext({
+    userAgent,
     viewport,
     screen: viewport,
     locale: "zh-CN",
@@ -72,6 +86,7 @@ export async function loginWithWeChat(
   // A poll response may arrive while the QR image is still being rendered.
   void flowFailure.promise.catch(() => {});
   let returnTimer: NodeJS.Timeout | undefined;
+  let qrFrame: Frame | null = null;
   const state: { status: LoginStatus } = { status: "initializing" };
   const update = (next: LoginStatus) => {
     if (state.status !== next) {
@@ -96,7 +111,10 @@ export async function loginWithWeChat(
     ) {
       entryFailure.reject(new LoginError(`EAMS 登录入口返回 HTTP ${response.status()}，未能进入统一身份认证。`));
     }
-    if (url.origin !== pollOrigin || url.pathname !== "/connect/l/qrconnect" || !response.ok()) {
+    if (
+      url.origin !== pollOrigin || url.pathname !== "/connect/l/qrconnect" ||
+      !response.ok() || response.frame() !== qrFrame
+    ) {
       return;
     }
     let body: string;
@@ -166,8 +184,9 @@ export async function loginWithWeChat(
       const selector = 'img.js_qrcode_img:visible[src^="/connect/qrcode/"]';
       const qr = isWeChatQrPage(new URL(page.url()))
         ? page.locator(selector).first()
-        : page.frameLocator("iframe#iframe").locator(selector).first();
+        : page.frameLocator("iframe#iframe:visible").first().locator(selector).first();
       await qr.waitFor({ state: "visible", timeout: navigationTimeout });
+      qrFrame = await (await qr.elementHandle())!.ownerFrame();
       const base64 = await qr.evaluate(async element => {
         const img = element as HTMLImageElement;
         let timer = 0;

@@ -115,12 +115,27 @@ export class Terminal {
 
     const headings = ["课程序号", "课程名称", "开课院系", "任课教师"];
     const data = courses.map(({ code, name, department, teacher }) => [code, name, department || "—", teacher || "—"]);
+    this.showTable(headings, data, [1, 2, 0, 3]);
+  }
+
+  showTextbooks(headings: string[], rows: string[][]): void {
+    this.stopProgress();
+    output.write(`  ${paint(1, "教材评价")}  ${paint(90, `${rows.length} 条记录`)}\n`);
+    if (!rows.length) {
+      output.write("  暂无教材评价。\n\n");
+      return;
+    }
+    this.showTable(headings, rows, [0, 2, 1, 4, 3, 5]);
+  }
+
+  private showTable(headings: string[], data: string[][], columnPriority: number[]): void {
     const limits = headings.map((heading, col) => Math.max(stringWidth(heading), ...data.map(row => stringWidth(row[col]))));
-    const budget = Math.max(16, Math.min(104, output.columns ?? 80) - 16);
+    const borderWidth = headings.length * 3 + 4;
+    const budget = Math.max(headings.length * 4, Math.min(104, output.columns ?? 80) - borderWidth);
     const widths = headings.map(heading => Math.min(stringWidth(heading), Math.floor(budget / headings.length)));
     let remaining = budget - widths.reduce((sum, width) => sum + width, 0);
     while (remaining > 0 && widths.some((width, col) => width < limits[col])) {
-      for (const col of [1, 2, 0, 3]) {
+      for (const col of columnPriority) {
         if (remaining > 0 && widths[col] < limits[col]) {
           widths[col]++;
           remaining--;

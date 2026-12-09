@@ -29,6 +29,7 @@ const networkSteps = new Map([
   [home.href, "eams.home"],
   [new URL("evaluate.action", eams).href, "eams.evaluate"],
   [new URL("evaluate!search.action", eams).href, "eams.evaluate-search"],
+  [new URL("evaluate!textbookEvalIndex.action", eams).href, "eams.evaluate-textbook-index"],
   [sso + "/authserver/login", "sso.login"],
   [sso + "/authserver/combinedLogin.do", "sso.wechat"],
   [sso + "/authserver/callback", "sso.callback"],

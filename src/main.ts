@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { CourseError, loadCourses } from "./courses.ts";
+import { CourseError, loadCourses, submitCourseRatings } from "./courses.ts";
 import { errorDetails } from "./diagnostics.ts";
 import { LoginError, loginWithWeChat } from "./login.ts";
 import { readSessionCache, saveSessionCache } from "./session-cache.ts";
@@ -13,7 +13,7 @@ async function main(): Promise<void> {
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
     console.log(
       "用法：node main.mjs [--log | --no-log] [--fresh-login]\n\n" +
-      "使用微信扫码登录电子科技大学 EAMS，查询本学期评教课程。按 Ctrl+C 取消。\n" +
+      "使用微信扫码登录电子科技大学 EAMS，随机为 5 条课程评教打五星，其余打四星，进入教材评价并显示清单。按 Ctrl+C 取消。\n" +
       "默认尝试恢复本地 EAMS 会话。换账号时可加 --fresh-login 重新扫码。\n" +
       `本地调试日志默认${EAMS_DEBUG_DEFAULT ? "开启" : "关闭"}。`,
     );
@@ -58,11 +58,20 @@ async function main(): Promise<void> {
       return;
     }
     log("courses confirmed");
-    const courses = await loadCourses(session, controller.signal, message => terminal.progress(message), log);
-    if (!saveSessionCache(session.cookies, log)) {
-      process.stderr.write("  无法保存更新后的本地会话，下次可能需要重新扫码。\n");
+    const progress = (message: string) => terminal.progress(message);
+    try {
+      const list = await loadCourses(session, controller.signal, progress, log);
+      terminal.showCourses(list.courses);
+      if (list.courses.length) {
+        const result = await submitCourseRatings(session, controller.signal, list, progress, log);
+        terminal.finish(`已发送课程星级 · 五星 ${result.fiveStars} 条 · 四星 ${result.fourStars} 条`, true);
+        terminal.showTextbooks(result.textbooks.headings, result.textbooks.rows);
+      }
+    } finally {
+      if (!saveSessionCache(session.cookies, log)) {
+        process.stderr.write("  无法保存更新后的本地会话，下次可能需要重新扫码。\n");
+      }
     }
-    terminal.showCourses(courses);
     log("courses result success");
   } catch (error) {
     const interrupted = controller.signal.aborted;
@@ -71,7 +80,7 @@ async function main(): Promise<void> {
     const message = interrupted
       ? signedIn ? "已取消评教流程。" : "已取消登录。"
       : error instanceof LoginError || error instanceof CourseError ? error.message
-        : signedIn ? "查询评教课程时发生错误。" : "登录过程中发生错误。";
+        : signedIn ? "评教流程发生错误。" : "登录过程中发生错误。";
     if (!interrupted && error instanceof CourseError) log(`courses failure ${error.message}`);
     terminal.finish(message, false);
     process.exitCode = interrupted ? 130 : 1;
@@ -87,7 +96,7 @@ async function confirmCourses(signal: AbortSignal): Promise<boolean> {
   const close = () => input.close();
   signal.addEventListener("abort", close, { once: true });
   try {
-    process.stderr.write("  ↵  按 Enter 开始评教流程，查询本学期课程 · Ctrl+C 退出\n");
+    process.stderr.write("  ↵  按 Enter 随机评星并进入教材评价 · Ctrl+C 退出\n");
     for await (const line of input) {
       signal.throwIfAborted();
       if (!line.trim()) return true;

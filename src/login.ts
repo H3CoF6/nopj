@@ -158,6 +158,18 @@ export async function loginWithWeChat(
   return runStep("verify-home", "微信已确认，但 SSO 未能返回 EAMS 首页。", log, async () => {
     const returnSignal = deadline(navigationTimeout);
     const landing = await session.read(callback, returnSignal, qr.url);
+    if (landing.url.origin === sso) {
+      const $ = load(landing.body.toString("utf8"));
+      $("script, style, template, noscript, [hidden]").remove();
+      const pageText = $("body").text().replace(/\s+/gu, "");
+      if (/(?:微信(?:账号|帐号|用户)?(?:尚未|还未|未|没有)绑定|(?:尚未|还未|未|没有)绑定(?:任何)?(?:学校(?:账号|帐号)|统一身份认证(?:账号|帐号)|微信(?:账号|帐号)?))/.test(pageText)) {
+        log("failure verify-home wechat-not-bound");
+        throw new LoginError("该微信未绑定学校账号。请先在统一身份认证中绑定，或使用已绑定的微信扫码。");
+      }
+      log("failure verify-home sso-rejected");
+      expectSuccess(landing, "学校统一身份认证");
+      throw new LoginError("学校统一身份认证未完成登录。若该微信尚未绑定学校账号，请先绑定后重试。");
+    }
     expectSuccess(landing, "认证回跳");
     if (landing.url.origin !== eams.origin || ![eams.pathname, home.pathname].includes(landing.url.pathname)) {
       throw new LoginError("微信已确认，但 SSO 未能返回 EAMS 首页。");

@@ -10,6 +10,24 @@ const nullParentPatch = {
   fixed: '      while (task2 && task2.isReset === 0',
 };
 
+// Custom task keys embed the parser's global task counter, which differs
+// between challenge versions. Match them by task path instead.
+const taskKeyPatches = [
+  ['"0>one>21-23"', '"0>one>21"'],
+  ['"0>one>71>one>4>two>2-348"', '"0>one>71>one>4>two>2"'],
+  ['"0>one>71>one>4>two>12-358"', '"0>one>71>one>4>two>12"'],
+  ['"0>one>71>one>4>two>4-350"', '"0>one>71>one>4>two>4"'],
+  ['"0>one>71>one>4>two>14-360"', '"0>one>71>one>4>two>14"'],
+  [
+    '                if (custask[current.key]) {\n                  return custask[current.key](...params);\n                }',
+    '                const taskKey = current.key.replace(/-\\d+$/, "");\n                if (custask[taskKey]) {\n                  return custask[taskKey](...params);\n                }',
+  ],
+  [
+    '        if (custask[task2.key]) return custask[task2.key](...params);',
+    '        const taskKey = task2.key.replace(/-\\d+$/, "");\n        if (custask[taskKey]) return custask[taskKey](...params);',
+  ],
+];
+
 const reference = path.resolve(process.argv[2] ?? '../rs-reverse');
 const resolveReference = createRequire(path.join(reference, 'package.json'));
 const root = path.resolve(import.meta.dirname, '..');
@@ -41,9 +59,10 @@ await build({
       b.onEnd(async result => {
         if (result.errors.length) return;
         const file = path.join(root, 'vendor/rs-core.cjs');
-        const source = await readFile(file, 'utf8');
-        if (!source.includes(nullParentPatch.broken)) return;
-        await writeFile(file, source.replace(nullParentPatch.broken, nullParentPatch.fixed));
+        let source = await readFile(file, 'utf8');
+        source = source.replace(nullParentPatch.broken, nullParentPatch.fixed);
+        for (const [broken, fixed] of taskKeyPatches) source = source.replace(broken, fixed);
+        await writeFile(file, source);
       });
     },
   }],

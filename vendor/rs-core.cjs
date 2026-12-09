@@ -420,19 +420,19 @@ var require_task = __commonJS({
   "../../misc/rs-reverse/src/handler/parser/task/index.js"(exports2, module2) {
     var gv3 = require_globalVarible();
     module2.exports = {
-      "0>one>21-23": (num) => {
+      "0>one>21": (num) => {
         return Math.abs(num) % 8;
       },
-      "0>one>71>one>4>two>2-348": () => {
+      "0>one>71>one>4>two>2": () => {
         return 102;
       },
-      "0>one>71>one>4>two>12-358": () => {
+      "0>one>71>one>4>two>12": () => {
         return 102;
       },
-      "0>one>71>one>4>two>4-350": () => {
+      "0>one>71>one>4>two>4": () => {
         return 224;
       },
-      "0>one>71>one>4>two>14-360": () => {
+      "0>one>71>one>4>two>14": () => {
         return 225;
       }
     };
@@ -488,8 +488,9 @@ var require_runTask = __commonJS({
               const current = child[key2];
               if (!key2) return current;
               return (...params) => {
-                if (custask[current.key]) {
-                  return custask[current.key](...params);
+                const taskKey = current.key.replace(/-\d+$/, "");
+                if (custask[taskKey]) {
+                  return custask[taskKey](...params);
                 }
                 if (allowTask && !allowTask[key2]) {
                   error("\u5F53\u524D\u4EFB\u52A1\u672A\u5728\u5141\u8BB8\u5217\u8868\uFF01", { key: current.key });
@@ -516,7 +517,8 @@ var require_runTask = __commonJS({
     }
     function taskFactory(task2, args2) {
       return (...params) => {
-        if (custask[task2.key]) return custask[task2.key](...params);
+        const taskKey = task2.key.replace(/-\d+$/, "");
+        if (custask[taskKey]) return custask[taskKey](...params);
         return module.exports(task2, params);
       };
     }

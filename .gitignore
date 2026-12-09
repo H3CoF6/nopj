@@ -5,3 +5,4 @@ main.mjs
 .eams-session.*.tmp
 login_eams.txt
 .eams-final-*/
+.rs-challenge/

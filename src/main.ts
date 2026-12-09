@@ -1,6 +1,5 @@
 import { appendFileSync } from "node:fs";
-import type { Browser } from "playwright";
-import { createLoginPage, launchBrowser, LoginError, loginWithWeChat } from "./login.ts";
+import { LoginError, loginWithWeChat } from "./login.ts";
 import { Terminal } from "./terminal.ts";
 
 declare const EAMS_DEBUG_DEFAULT: boolean;
@@ -29,24 +28,16 @@ async function main(): Promise<void> {
   const log = createLogger(args[0] === "--log" || (args[0] !== "--no-log" && EAMS_DEBUG_DEFAULT));
   const terminal = new Terminal();
   terminal.update("initializing");
-  let browser: Browser | undefined;
-  let interrupted = false;
-  const cancel = () => {
-    interrupted = true;
-    void browser?.close().catch(() => {});
-  };
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
   process.on("SIGINT", cancel);
   process.on("SIGTERM", cancel);
   try {
-    log("browser launch");
-    browser = await launchBrowser();
-    log("browser ready");
-    if (interrupted) throw new LoginError("已取消登录。");
-    const page = await createLoginPage(browser);
-    await loginWithWeChat(page, status => terminal.update(status), image => terminal.showQr(image), log);
+    await loginWithWeChat(controller.signal, status => terminal.update(status), image => terminal.showQr(image), log);
     log("result success");
     terminal.finish("EAMS 登录成功，已取得会话 Cookie。", true);
   } catch (error) {
+    const interrupted = controller.signal.aborted;
     log(`result ${interrupted ? "canceled" : "failed"}`);
     const message = interrupted
       ? "已取消登录。"
@@ -54,7 +45,6 @@ async function main(): Promise<void> {
     terminal.finish(message, false);
     process.exitCode = interrupted ? 130 : 1;
   } finally {
-    await browser?.close().catch(() => {});
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
   }

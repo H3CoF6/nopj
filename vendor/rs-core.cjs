@@ -1,5 +1,4 @@
 // Derived from pysunday/rs-reverse c9c382e. See RS-LICENSE and README.md.
-"use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
   try {
@@ -1630,7 +1629,6 @@ var require_len166 = __commonJS({
 // scripts/rs-basearr.cjs
 var require_rs_basearr = __commonJS({
   "scripts/rs-basearr.cjs"(exports2, module2) {
-    "use strict";
     var parser2 = require_parser();
     var referenceBasearr = require_len166();
     module2.exports = (config) => {

@@ -1,3 +1,4 @@
+import jpeg from "jpeg-js";
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import QRCode from "qrcode";
@@ -44,8 +45,15 @@ export class Terminal {
   }
 
   showQr(image: Buffer): void {
-    const png = PNG.sync.read(image);
-    const decoded = jsQR.default(new Uint8ClampedArray(png.data), png.width, png.height);
+    let pixels: { data: Buffer; width: number; height: number };
+    try {
+      pixels = image[0] === 0xff && image[1] === 0xd8
+        ? jpeg.decode(image, { maxResolutionInMP: 4, maxMemoryUsageInMB: 32 })
+        : PNG.sync.read(image);
+    } catch (error) {
+      throw new LoginError("无法读取微信二维码图像，请重新运行。", { cause: error });
+    }
+    const decoded = jsQR.default(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height);
     if (!decoded?.data) {
       throw new LoginError("无法识别微信二维码图像，请重新运行。");
     }

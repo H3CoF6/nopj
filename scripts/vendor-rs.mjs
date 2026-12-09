@@ -9,6 +9,8 @@ await build({
   entryPoints: [path.join(root, 'scripts/rs-entry.cjs')],
   outfile: path.join(root, 'vendor/rs-core.cjs'),
   bundle: true, platform: 'node', format: 'cjs', target: 'node22',
+  // The upstream interpreter shares variables between direct eval calls.
+  tsconfigRaw: { compilerOptions: { alwaysStrict: false } },
   packages: 'external', legalComments: 'inline',
   banner: { js: '// Derived from pysunday/rs-reverse c9c382e. See RS-LICENSE and README.md.' },
   plugins: [{

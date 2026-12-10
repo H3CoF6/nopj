@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { CourseError, loadCourses, resumeTextbooks, submitCourseRatings, submitFinalEvaluation, type TextbookList } from "./courses.ts";
+import { CourseError, loadCourses, resumeTextbooks, submitCourseRatings, submitFinalEvaluation, type CourseList, type TextbookList } from "./courses.ts";
 import { LoginError, loginWithWeChat } from "./login.ts";
 import { readSessionCache, saveSessionCache } from "./session-cache.ts";
 import { Terminal } from "./terminal.ts";
@@ -55,13 +55,15 @@ async function main(): Promise<void> {
     if (!profile) process.stderr.write("  EAMS 首页未提供姓名和学号。\n");
     const progress = (message: string) => terminal.progress(message);
     const signal = controller.signal;
+    const finishIfSubmitted = (list: CourseList) => {
+      if (!list.canCancel || list.canFinalize) return false;
+      terminal.finish("EAMS 显示本学期评教已提交。", true);
+      return true;
+    };
     const finalize = async (expectedSemester?: string) => {
       const list = await loadCourses(session, signal, progress);
       if (expectedSemester && list.semester !== expectedSemester) throw new CourseError("总提交页面的学期已变化。");
-      if (list.canCancel && !list.canFinalize) {
-        terminal.finish("EAMS 显示本学期评教已提交。", true);
-        return;
-      }
+      if (finishIfSubmitted(list)) return;
       if (!list.canFinalize) throw new CourseError("EAMS 当前没有开放评教总提交。");
       terminal.finish(`待总提交 · 学期 ${list.semester} · ${list.courses.length} 门课程`, true);
       if (!await confirm(signal, "总提交后不可更改。输入 submit 并按 Enter 确认 · Ctrl+C 退出", ["submit", "提交"], { emptyCancels: false })) {
@@ -83,14 +85,14 @@ async function main(): Promise<void> {
       if (resumeAtTextbooks) {
         textbooks = await resumeTextbooks(session, controller.signal, progress);
       } else {
-        if (!await confirm(controller.signal, "↵  按 Enter 随机评星并进入教材评价 · Ctrl+C 退出", "")) {
+        const list = await loadCourses(session, signal, progress);
+        terminal.showCourses(list.courses);
+        if (finishIfSubmitted(list) || !list.courses.length) return;
+        if (!await confirm(signal, "↵  按 Enter 随机评星并进入教材评价 · Ctrl+C 退出", "")) {
           terminal.finish("已退出评教流程。", false);
           return;
         }
-        const list = await loadCourses(session, controller.signal, progress);
-        terminal.showCourses(list.courses);
-        if (!list.courses.length) return;
-        const result = await submitCourseRatings(session, controller.signal, list, progress);
+        const result = await submitCourseRatings(session, signal, list, progress);
         terminal.finish(`已发送课程星级 · 五星 ${result.fiveStars} 条 · 四星 ${result.fourStars} 条`, true);
         textbooks = result.textbooks;
       }

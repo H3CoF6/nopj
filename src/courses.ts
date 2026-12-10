@@ -14,7 +14,7 @@ export interface Course {
 
 export class CourseError extends Error {}
 
-interface CourseList {
+export interface CourseList {
   courses: Course[];
   semester: string;
   search: URL;

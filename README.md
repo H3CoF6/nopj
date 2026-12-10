@@ -12,6 +12,8 @@
 
 - 慢速开始：
 
+  下载release运行，或者：
+
   ```bash
   git clone https://github.com/H3CoF6/nopj
   cd nopj
@@ -23,9 +25,6 @@
   # 或者
   node main.mjs
   ```
-
-- 你也可以在release里面下载打包了node的版本
-  <del>但是写readme的时候ci还没开写呢，不确定未来会写哦</del>
 
 #### thanks
 

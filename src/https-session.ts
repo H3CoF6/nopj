@@ -23,7 +23,6 @@ export class HttpsSession {
   constructor(
     private readonly origins: ReadonlySet<string>,
     private readonly userAgent: string,
-    private readonly log: (response: HttpsResponse, redirect?: URL) => void,
     readonly cookies = new CookieJar(),
   ) {}
 
@@ -38,7 +37,6 @@ export class HttpsSession {
         this.cookies.setCookieSync(cookie, url.href, { ignoreError: true });
       }
       const redirect = redirectStatuses.has(status) && headers.location ? new URL(headers.location, url) : undefined;
-      this.log(response, redirect);
       if (!redirect) return response;
       if (options.form || ((options.ajax || options.sameOriginOnly) && redirect.origin !== url.origin)) return response;
       referer ??= url;

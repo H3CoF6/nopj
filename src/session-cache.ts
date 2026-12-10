@@ -5,17 +5,17 @@ import { eams } from "./login.ts";
 
 const cache = new URL("./.eams-session.json", import.meta.url);
 
-export function readSessionCache(log: (message: string) => void): CookieJar | undefined {
+export function readSessionCache(): CookieJar | undefined {
   try {
     const data = JSON.parse(readFileSync(cache, "utf8")) as SerializedCookieJar;
     data.cookies = data.cookies.filter(cookie => cookie.domain === eams.hostname);
     return CookieJar.deserializeSync(data);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") log("session cache read failed");
+  } catch {
+    return undefined;
   }
 }
 
-export function saveSessionCache(jar: CookieJar, log: (message: string) => void): boolean {
+export function saveSessionCache(jar: CookieJar): boolean {
   const temp = new URL(`./.eams-session.${randomUUID()}.tmp`, cache);
   try {
     const data = jar.serializeSync();
@@ -25,11 +25,10 @@ export function saveSessionCache(jar: CookieJar, log: (message: string) => void)
     renameSync(temp, cache);
     return true;
   } catch {
-    log("session cache write failed");
     try {
       rmSync(temp, { force: true });
     } catch {
-      log("session cache cleanup failed");
+      // Cleanup is best effort when saving fails.
     }
     return false;
   }

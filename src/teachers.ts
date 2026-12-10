@@ -1,8 +1,7 @@
 import { randomInt } from "node:crypto";
 import { load } from "cheerio";
 import { CourseError, readPage, teacherQuestionnaire, type TextbookList } from "./courses.ts";
-import { errorDetails } from "./diagnostics.ts";
-import type { HttpsResponse, HttpsSession } from "./https-session.ts";
+import type { HttpsSession } from "./https-session.ts";
 import { eams, setChallengeCookie } from "./login.ts";
 
 const selector = 'form[name="qtnaireEvaForm"]';
@@ -39,26 +38,16 @@ export async function completeTeacherEvaluations(
   textbooks: TextbookList,
   loading: (message: string) => void,
   progress: TeacherProgress,
-  log: (message: string) => void,
-  capture: (page: "teacher-questionnaire" | "teacher-submit" | "teacher-redirect", response: HttpsResponse) => void,
 ): Promise<{ total: number; confirmationStatus: number }> {
   if (textbooks.books.some(book => book.evaluationId) || !textbooks.teacherEntry) {
     throw new CourseError("教材评教全部完成后才能进入教师评教。");
   }
   const entry = textbooks.teacherEntry;
   const { semester } = textbooks;
-  const open = async (index: number, referer: URL, last = false) => {
+  const open = async (index: number, referer: URL) => {
     const form = new URLSearchParams(entry);
     form.set("index", String(index));
-    let response: HttpsResponse | undefined;
-    const page = await readPage(session, signal, log, teacherQuestionnaire, referer, "教师问卷", selector, form, challengeAttempts,
-      result => {
-        if (last) capture("teacher-questionnaire", result);
-        else if (index === 0) response = result;
-      });
-    if (response && Number(questionnaireCounter.exec(page(selector).text())?.[1]) === 1) {
-      capture("teacher-questionnaire", response);
-    }
+    const page = await readPage(session, signal, teacherQuestionnaire, referer, "教师问卷", selector, form, challengeAttempts);
     return readQuestionnaire(page, semester, index);
   };
 
@@ -74,7 +63,7 @@ export async function completeTeacherEvaluations(
   const checkDuplicate = async (candidate: string) => {
     const check = new URLSearchParams({ semesterId: semester, evaText: candidate, evaResultId: item.id });
     try {
-      const page = await readPage(session, signal, log, checkComment, teacherQuestionnaire, "教师评语查重",
+      const page = await readPage(session, signal, checkComment, teacherQuestionnaire, "教师评语查重",
         "body:not(:has(script))", check, challengeAttempts);
       const result = page("body").text().trim();
       if (result === "success" || result === "failure") return result === "success";
@@ -101,7 +90,7 @@ export async function completeTeacherEvaluations(
       if (!last) {
         usedComments.add(item.comment);
         progress(item, "retained");
-        item = await open(index + 1, teacherQuestionnaire, index + 2 === total);
+        item = await open(index + 1, teacherQuestionnaire);
         continue;
       }
       if (!await checkDuplicate(item.comment)) throw new CourseError(`${item.teacher} · 已保存的评语未通过查重。`);
@@ -144,28 +133,13 @@ export async function completeTeacherEvaluations(
         try {
           await setChallengeCookie(session, response, deadline);
         } catch (error) {
-          log(`teachers challenge failure ${errorDetails(error)}`);
           deadline.throwIfAborted();
           if (attempt === challengeAttempts) throw error;
         }
         response = await send();
       }
       if (last) {
-        capture("teacher-submit", response);
-        if (response.status === 302 || response.status === 303) {
-          const location = response.headers.location;
-          const target = location && URL.canParse(location, response.url) ? new URL(location, response.url) : undefined;
-          if (target?.origin === eams.origin && !target.username && !target.password) {
-            try {
-              const redirectPage = await session.read(target, AbortSignal.any([signal, AbortSignal.timeout(15_000)]), response.url,
-                { sameOriginOnly: true });
-              capture("teacher-redirect", redirectPage);
-            } catch (error) {
-              signal.throwIfAborted();
-              log(`teacher final redirect capture failed ${errorDetails(error)}`);
-            }
-          }
-        } else if (response.status !== 200) {
+        if (response.status !== 200 && response.status !== 302 && response.status !== 303) {
           throw new CourseError(`教师评教确认返回 HTTP ${response.status}。`);
         }
         progress(item, "confirmed");
@@ -180,7 +154,6 @@ export async function completeTeacherEvaluations(
       if (response.status === 200) {
         try {
           next = readQuestionnaire(load(response.body.toString("utf8")), semester, index + 1);
-          if (next.index + 1 === total) capture("teacher-questionnaire", response);
         } catch (error) {
           if (!(error instanceof CourseError)) throw error;
         }
@@ -191,7 +164,7 @@ export async function completeTeacherEvaluations(
     }
     usedComments.add(comment);
     progress(item, "done");
-    item = next ?? await open(index + 1, teacherQuestionnaire, index + 2 === total);
+    item = next ?? await open(index + 1, teacherQuestionnaire);
   }
 }
 

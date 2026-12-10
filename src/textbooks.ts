@@ -1,6 +1,5 @@
 import { parseExpression } from "@babel/parser";
 import { CourseError, loadTextbooks, readPage, textbookIndex, textbookQuestionnaire, type TextbookList } from "./courses.ts";
-import { errorDetails } from "./diagnostics.ts";
 import type { HttpsSession } from "./https-session.ts";
 import { eams, setChallengeCookie } from "./login.ts";
 
@@ -21,7 +20,6 @@ export async function prepareTextbooks(
   signal: AbortSignal,
   list: TextbookList,
   progress: (message: string) => void,
-  log: (message: string) => void,
 ): Promise<PreparedTextbook[]> {
   const prepared: PreparedTextbook[] = [];
   for (const { row, evaluationId: id } of list.books) {
@@ -31,7 +29,7 @@ export async function prepareTextbooks(
     const url = new URL(textbookQuestionnaire);
     url.searchParams.set("evaTextbook.id", id);
     url.searchParams.set("_", String(Date.now()));
-    const page = await readPage(session, signal, log, url, list.url, "教材问卷", formSelector);
+    const page = await readPage(session, signal, url, list.url, "教材问卷", formSelector);
     const form = page(formSelector);
     const action = form.attr("action");
     const endpoint = action && URL.canParse(action, url) ? new URL(action, url) : undefined;
@@ -114,7 +112,6 @@ export async function submitTextbooks(
   prepared: PreparedTextbook[],
   progress: (message: string) => void,
   completed: (title: string) => void,
-  log: (message: string) => void,
 ): Promise<TextbookList> {
   for (const book of prepared) {
     signal.throwIfAborted();
@@ -129,7 +126,7 @@ export async function submitTextbooks(
       let response = await send();
       for (let attempt = 1; attempt <= 3 && response.status === 202 && response.body.includes("$_ts.nsd"); attempt++) {
         // Reconcile the one-time submission before retrying an intercepted request.
-        const current = await loadTextbooks(session, deadline, log, list.url, book.url, list.semester);
+        const current = await loadTextbooks(session, deadline, list.url, book.url, list.semester);
         if (!current.books.some(entry => entry.evaluationId === book.id && sameBook(entry.row, book.row)) ||
             completedCount(current, book.row) !== previousCount) {
           throw new Error("Textbook state changed after interception");
@@ -139,7 +136,6 @@ export async function submitTextbooks(
             await setChallengeCookie(session, response, deadline);
             break;
           } catch (error) {
-            log(`textbooks challenge failure ${errorDetails(error)}`);
             deadline.throwIfAborted();
             if (solve === 3) throw error;
           }
@@ -153,7 +149,7 @@ export async function submitTextbooks(
           next.searchParams.get("semester.id") !== list.semester) {
         throw new Error(`Unexpected textbook submit response (HTTP ${response.status})`);
       }
-      const updated = await loadTextbooks(session, deadline, log, next, book.url, list.semester);
+      const updated = await loadTextbooks(session, deadline, next, book.url, list.semester);
       if (updated.books.some(entry => entry.evaluationId === book.id) ||
           completedCount(updated, book.row) !== previousCount + 1) {
         throw new Error("Textbook was not marked complete");

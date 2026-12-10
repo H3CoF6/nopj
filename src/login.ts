@@ -23,25 +23,6 @@ const solveChallenge = createRequire(import.meta.url)("./vendor/rs-core.cjs") as
   fingerprint: Record<string, string>;
 }) => { name: string; value: string };
 
-const networkSteps = new Map([
-  [eams.origin + "/eams", "eams.entry"],
-  [eams.href, "eams.entry"],
-  [home.href, "eams.home"],
-  [new URL("evaluate.action", eams).href, "eams.evaluate"],
-  [new URL("evaluate!search.action", eams).href, "eams.evaluate-search"],
-  [new URL("evaluate!save.action.action", eams).href, "eams.evaluate-save"],
-  [new URL("evaluate!textbookEvalIndex.action", eams).href, "eams.evaluate-textbook-index"],
-  [new URL("evaluate!textbookEval.action", eams).href, "eams.evaluate-textbook"],
-  [new URL("evaluate!finishAnswer.action", eams).href, "eams.evaluate-finish-answer"],
-  [new URL("evaluate!loadQtnaire.action", eams).href, "eams.evaluate-teacher"],
-  [new URL("evaluate!checkedTextEvaluate.action", eams).href, "eams.evaluate-check-comment"],
-  [sso + "/authserver/login", "sso.login"],
-  [sso + "/authserver/combinedLogin.do", "sso.wechat"],
-  [sso + "/authserver/callback", "sso.callback"],
-  [qrOrigin + "/connect/qrconnect", "wechat.page"],
-  [pollOrigin + "/connect/l/qrconnect", "wechat.poll"],
-]);
-
 export type LoginStatus = "initializing" | "restoring" | "loading-qr" | "waiting" | "scanned" | "canceled" | "returning";
 
 export interface EamsProfile {
@@ -55,45 +36,34 @@ export async function loginWithWeChat(
   signal: AbortSignal,
   report: (status: LoginStatus) => void,
   showQr: (image: Buffer) => void,
-  log: (message: string) => void = () => {},
   cachedCookies?: CookieJar,
   cachedOnly = false,
 ): Promise<{ session: HttpsSession; profile?: EamsProfile; resumed?: boolean }> {
   let status: LoginStatus | undefined;
-  const createSession = (cookies?: CookieJar) => new HttpsSession(origins, userAgent, ({ url, status: httpStatus }, redirect) => {
-    const step = networkStep(url);
-    if (!step && status !== "returning") return;
-    const target = redirect ? ` -> ${networkStep(redirect) ?? otherRoute(redirect)}` : "";
-    const ticket = redirect?.origin === eams.origin && redirect.searchParams.has("ticket") ? " ticket=present" : "";
-    log(`http ${step ?? otherRoute(url)} ${httpStatus}${target}${ticket}`);
-  }, cookies);
   const update = (next: LoginStatus) => {
     if (status === next) return;
     status = next;
-    log(`state ${next}`);
     report(next);
   };
   const deadline = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
   if (cachedCookies && hasSessionCookie(cachedCookies)) {
     update("restoring");
-    const cachedSession = createSession(cachedCookies);
+    const cachedSession = new HttpsSession(origins, userAgent, cachedCookies);
     try {
       const resumeSignal = deadline(navigationTimeout);
       const page = await cachedSession.read(home, resumeSignal, undefined, { sameOriginOnly: true });
       const profile = await verifyHome(cachedSession, page, resumeSignal);
-      log("session cache accepted");
       return { session: cachedSession, profile, resumed: true };
-    } catch (error) {
+    } catch {
       signal.throwIfAborted();
-      log(`session cache rejected ${error instanceof Error ? error.name : "Error"}`);
     }
   }
   if (cachedOnly) throw new LoginError("本地 EAMS 会话缺失或已失效。");
 
-  const session = createSession();
+  const session = new HttpsSession(origins, userAgent);
   update("initializing");
-  const entry = await runStep("open-entry", "无法从 EAMS 打开统一身份认证，请检查网络和学校站点。", log, async () => {
+  const entry = await runStep("无法从 EAMS 打开统一身份认证，请检查网络和学校站点。", async () => {
     const entrySignal = deadline(navigationTimeout);
     const entryUrl = new URL("/eams", eams);
     let page = await session.read(entryUrl, entrySignal);
@@ -104,7 +74,6 @@ export async function loginWithWeChat(
         page = await session.read(page.url, entrySignal, page.url);
       } catch (error) {
         if (entrySignal.aborted) throw error;
-        log(`challenge retry eams.entry ${attempt} ${error instanceof Error ? error.name : "Error"}`);
         page = await session.read(entryUrl, entrySignal);
       }
     }
@@ -112,7 +81,7 @@ export async function loginWithWeChat(
   });
 
   update("loading-qr");
-  const { qr, image, uuid, callback } = await runStep("read-qr", "微信二维码加载失败，请检查微信登录页面是否可访问。", log, async () => {
+  const { qr, image, uuid, callback } = await runStep("微信二维码加载失败，请检查微信登录页面是否可访问。", async () => {
     const qrSignal = deadline(navigationTimeout);
     expectSuccess(entry, "EAMS 登录入口");
     let qr = entry;
@@ -156,7 +125,7 @@ export async function loginWithWeChat(
   showQr(image.body);
   update("waiting");
 
-  const code = await runStep("wait-for-confirmation", "等待微信扫码确认失败或超时，请重新运行。", log, async () => {
+  const code = await runStep("等待微信扫码确认失败或超时，请重新运行。", async () => {
     const pollSignal = deadline(confirmationTimeout);
     const poll = new URL("/connect/l/qrconnect", pollOrigin);
     poll.searchParams.set("uuid", uuid);
@@ -165,7 +134,6 @@ export async function loginWithWeChat(
       expectSuccess(response, "微信扫码状态查询");
       const text = response.body.toString("utf8");
       const status = /\bwx_errcode\s*=\s*(\d+)\b/.exec(text)?.[1];
-      if (status) log(`wechat.status ${status}`);
       switch (status) {
         case "405": {
           const code = /\bwx_code\s*=\s*['"]([\w-]+)['"]/.exec(text)?.[1];
@@ -194,7 +162,7 @@ export async function loginWithWeChat(
 
   update("returning");
   callback.searchParams.set("code", code);
-  return runStep("verify-home", "微信已确认，但 SSO 未能返回 EAMS 首页。", log, async () => {
+  return runStep("微信已确认，但 SSO 未能返回 EAMS 首页。", async () => {
     const returnSignal = deadline(navigationTimeout);
     let landing = await session.read(callback, returnSignal, qr.url);
     if (landing.status === 202 && landing.url.origin === eams.origin && landing.body.includes("$_ts.nsd")) {
@@ -206,10 +174,8 @@ export async function loginWithWeChat(
       $("script, style, template, noscript, [hidden]").remove();
       const pageText = $("body").text().replace(/\s+/gu, "");
       if (/(?:微信(?:账号|帐号|用户)?(?:尚未|还未|未|没有)绑定|(?:尚未|还未|未|没有)绑定(?:任何)?(?:学校(?:账号|帐号)|统一身份认证(?:账号|帐号)|微信(?:账号|帐号)?))/.test(pageText)) {
-        log("failure verify-home wechat-not-bound");
         throw new LoginError("该微信未绑定学校账号。请先在统一身份认证中绑定，或使用已绑定的微信扫码。");
       }
-      log("failure verify-home sso-rejected");
       expectSuccess(landing, "学校统一身份认证");
       throw new LoginError("学校统一身份认证未完成登录。若该微信尚未绑定学校账号，请先绑定后重试。");
     }
@@ -252,19 +218,6 @@ function readLoggedInHome(response: HttpsResponse) {
   if ($('a[href^="/eams/logout.action"]').length) return $;
 }
 
-function networkStep(url: URL): string | undefined {
-  return url.origin === qrOrigin && url.pathname.startsWith("/connect/qrcode/")
-    ? "wechat.image"
-    : networkSteps.get(url.origin + url.pathname);
-}
-
-function otherRoute(url: URL): string {
-  if (url.origin === sso) return "sso.other";
-  if (url.origin === eams.origin) return "eams.other";
-  if (url.origin === qrOrigin || url.origin === pollOrigin) return "wechat.other";
-  return "external";
-}
-
 export async function setChallengeCookie(session: HttpsSession, page: HttpsResponse, signal: AbortSignal): Promise<void> {
   const $ = load(page.body.toString("utf8"));
   const params = $("script:not([src])").toArray().map(element => $(element).text()).join("\n");
@@ -300,17 +253,13 @@ function expectSuccess(response: HttpsResponse, service: string): void {
 }
 
 async function runStep<T>(
-  step: string,
   message: string,
-  log: (message: string) => void,
   action: () => Promise<T>,
 ): Promise<T> {
   try {
     return await action();
   } catch (error) {
     if (error instanceof LoginError) throw error;
-    const name = error instanceof Error ? error.name : "Error";
-    log(`failure ${step} ${name}`);
     throw new LoginError(message, { cause: error });
   }
 }

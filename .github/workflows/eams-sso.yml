@@ -1,0 +1,55 @@
+name: EAMS SSO check
+
+on:
+  schedule:
+    - cron: '0 16 * * *' # 00:00 Asia/Shanghai
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install Playwright
+        run: |
+          python3 -m venv "$RUNNER_TEMP/eams-sso"
+          "$RUNNER_TEMP/eams-sso/bin/python" -m pip install playwright==1.65.3
+
+      - name: Check whether EAMS reaches SSO
+        run: |
+          "$RUNNER_TEMP/eams-sso/bin/python" - <<'PY'
+          from urllib.parse import urlsplit
+
+          from playwright.sync_api import Error, sync_playwright
+
+          def is_sso_login(url):
+              parts = urlsplit(url)
+              return (parts.scheme, parts.netloc, parts.path) == (
+                  "https", "idas.uestc.edu.cn", "/authserver/login"
+              )
+
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(channel="chrome")
+              page = browser.new_page()
+              initial = None
+              try:
+                  with page.expect_response(
+                      lambda response: is_sso_login(response.url)
+                      and response.request.is_navigation_request()
+                      and response.frame == page.main_frame,
+                      timeout=45_000,
+                  ) as sso:
+                      initial = page.goto("https://eams.uestc.edu.cn/eams", wait_until="commit", timeout=45_000)
+                  response = sso.value
+                  if not response.ok:
+                      raise SystemExit(f"SSO login returned HTTP {response.status}.")
+                  page.wait_for_url(is_sso_login, wait_until="domcontentloaded", timeout=15_000)
+              except Error as error:
+                  status = f" HTTP {initial.status} on initial navigation." if initial else ""
+                  raise SystemExit(f"Could not open the UESTC SSO login page ({type(error).__name__}).{status}")
+              finally:
+                  browser.close()
+          print("EAMS reached the UESTC SSO login page.")
+          PY

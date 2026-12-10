@@ -7,8 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/main.ts --bundle --packages=external --platform=node --target=node22 --format=esm --define:EAMS_DEBUG_DEFAULT=true --outfile=main.mjs",
-    "build:release": "tsc --noEmit && esbuild src/main.ts --bundle --packages=external --platform=node --target=node22 --format=esm --define:EAMS_DEBUG_DEFAULT=false --outfile=main.mjs",
+    "build": "tsc --noEmit && esbuild src/main.ts --bundle --packages=external --platform=node --target=node22 --format=esm --outfile=main.mjs",
+    "build:release": "npm run build",
     "start": "node main.mjs"
   },
   "dependencies": {

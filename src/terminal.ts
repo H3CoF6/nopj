@@ -30,7 +30,7 @@ export class Terminal {
 
   constructor() {
     output.write(`\n  ${paint(36, "╭─────────────────╮")}\n`);
-    output.write(`  ${paint(36, "│")}   ${paint(1, "UESTC EAMS")}    ${paint(36, "│")}\n`);
+    output.write(`  ${paint(36, "│")}   ${paint(1, "UESTC NoPJ")}    ${paint(36, "│")}\n`);
     output.write(`  ${paint(36, "╰─────────────────╯")}\n\n`);
   }
 

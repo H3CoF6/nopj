@@ -12,7 +12,7 @@
 
 - 慢速开始：
 
-  下载release运行，或者：
+  下载 release 解压后运行 `start.bat`：`nopj.zip` 自带 Node.js，`nopj-lite.zip` 需要系统已装 Node.js 22+。或者：
 
   ```bash
   git clone https://github.com/H3CoF6/nopj

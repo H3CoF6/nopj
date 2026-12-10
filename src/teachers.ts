@@ -1,4 +1,5 @@
 import { randomInt } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import { load } from "cheerio";
 import { CourseError, readPage, teacherQuestionnaire, type TextbookList } from "./courses.ts";
 import type { HttpsSession } from "./https-session.ts";
@@ -59,6 +60,18 @@ export async function completeTeacherEvaluations(
   const choices = new Set(commentChoices());
   const availableComments = [...choices];
   if (availableComments.length < total) throw new CourseError("可用的不重复评语数量不足。");
+
+  // EAMS 会在保存问卷后对同一门课程的教师问卷重新排序，按固定位置回读会读到别人的问卷，
+  // 因此按 evaResult.id 从原位置附近开始环状扫描定位。
+  const locate = async (id: string, start: number): Promise<Questionnaire | undefined> => {
+    for (let step = 0; step < total; step++) {
+      const position = (start + step) % total;
+      const candidate = await open(position, teacherQuestionnaire);
+      if (candidate.total !== total) throw new CourseError("教师评教清单发生变化。");
+      if (candidate.id === id) return candidate;
+    }
+    return undefined;
+  };
 
   const checkDuplicate = async (candidate: string) => {
     const check = new URLSearchParams({ semesterId: semester, evaText: candidate, evaResultId: item.id });
@@ -125,10 +138,11 @@ export async function completeTeacherEvaluations(
 
     progress(item, "saving");
     let next: Questionnaire | undefined;
+    let response: Awaited<ReturnType<typeof session.read>> | undefined;
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(70_000)]);
       const send = () => session.read(teacherQuestionnaire, deadline, teacherQuestionnaire, { ajax: true, form });
-      let response = await send();
+      response = await send();
       for (let attempt = 1; attempt <= challengeAttempts && response.status === 202 && response.body.includes("$_ts.nsd"); attempt++) {
         try {
           await setChallengeCookie(session, response, deadline);
@@ -146,10 +160,16 @@ export async function completeTeacherEvaluations(
         return { total, confirmationStatus: response.status };
       }
       progress(item, "verifying");
-      const saved = await open(item.index, teacherQuestionnaire);
-      if (saved.id !== item.id || saved.comment !== comment || saved.stars !== item.stars ||
+      const saved = await locate(item.id, item.index);
+      if (!saved) throw new Error(`Saved questionnaire ${item.id} was not found after submission (HTTP ${response.status})`);
+      if (saved.comment !== comment || saved.stars !== item.stars ||
           saved.checked.join(",") !== indicators.join(",") || ai.some((answer, index) => answer !== saved.ai[index])) {
-        throw new Error(`Teacher answers did not match after submission (HTTP ${response.status})`);
+        throw new Error(`Teacher answers did not match after submission (HTTP ${response.status}): ` +
+          `id ${saved.id === item.id ? "ok" : `${saved.id}≠${item.id}`}; ` +
+          `stars ${saved.stars === item.stars ? "ok" : `${saved.stars}≠${item.stars}`}; ` +
+          `checked ${saved.checked.join(",") === indicators.join(",") ? "ok" : `${saved.checked.join(",")}≠${indicators.join(",")}`}; ` +
+          `comment ${saved.comment === comment ? "ok" : `saved=${JSON.stringify(saved.comment.slice(0, 60))}`}; ` +
+          `ai ${saved.ai.join(",") === ai.join(",") ? "ok" : `${saved.ai.join(",")}≠${ai.join(",")}`}`);
       }
       if (response.status === 200) {
         try {
@@ -159,8 +179,18 @@ export async function completeTeacherEvaluations(
         }
       }
     } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      try {
+        appendFileSync(new URL("./.eams-debug.log", import.meta.url), `${JSON.stringify({
+          time: new Date().toISOString(), index, total, teacher: item.teacher, course: item.course,
+          id: item.id, status: response?.status, detail, comment, indicators, ai, stars: item.stars,
+          body: response?.body.toString("utf8").slice(0, 30000),
+        })}\n`);
+      } catch {
+        // Diagnostics are best effort.
+      }
       if (last && error instanceof CourseError) throw error;
-      throw new CourseError(`无法确认「${item.teacher} · ${item.course}」的提交结果，请先核对该问卷。`, { cause: error });
+      throw new CourseError(`无法确认「${item.teacher} · ${item.course}」的提交结果（${detail}），请先核对该问卷。`, { cause: error });
     }
     usedComments.add(comment);
     progress(item, "done");

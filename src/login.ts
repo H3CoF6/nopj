@@ -65,19 +65,7 @@ export async function loginWithWeChat(
   update("initializing");
   const entry = await runStep("无法从 EAMS 打开统一身份认证，请检查网络和学校站点。", async () => {
     const entrySignal = deadline(navigationTimeout);
-    const entryUrl = new URL("/eams", eams);
-    let page = await session.read(entryUrl, entrySignal);
-    for (let attempt = 1; page.status === 202; attempt++) {
-      if (attempt > challengeAttempts) throw new LoginError("EAMS 瑞数验证多次求解失败，请稍后重试。");
-      try {
-        await setChallengeCookie(session, page, entrySignal);
-        page = await session.read(page.url, entrySignal, page.url);
-      } catch (error) {
-        if (entrySignal.aborted) throw error;
-        page = await session.read(entryUrl, entrySignal);
-      }
-    }
-    return page;
+    return reachSso(session, entrySignal);
   });
 
   update("loading-qr");
@@ -250,6 +238,23 @@ function expectSuccess(response: HttpsResponse, service: string): void {
   if (response.status < 200 || response.status >= 300) {
     throw new LoginError(`${service}返回 HTTP ${response.status}。`);
   }
+}
+
+/** 打开 EAMS 入口，求解瑞数验证直至离开挑战页（通常是落到 SSO 登录页）。 */
+export async function reachSso(session: HttpsSession, signal: AbortSignal): Promise<HttpsResponse> {
+  const entryUrl = new URL("/eams", eams);
+  let page = await session.read(entryUrl, signal);
+  for (let attempt = 1; page.status === 202; attempt++) {
+    if (attempt > challengeAttempts) throw new LoginError("EAMS 瑞数验证多次求解失败，请稍后重试。");
+    try {
+      await setChallengeCookie(session, page, signal);
+      page = await session.read(page.url, signal, page.url);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      page = await session.read(entryUrl, signal);
+    }
+  }
+  return page;
 }
 
 async function runStep<T>(

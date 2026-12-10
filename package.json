@@ -9,6 +9,8 @@
   "scripts": {
     "build": "tsc --noEmit && esbuild src/main.ts --bundle --packages=external --platform=node --target=node22 --format=esm --outfile=main.mjs",
     "build:release": "npm run build",
+    "check:sso": "npm run typecheck && esbuild scripts/check-sso.ts --bundle --packages=external --platform=node --target=node22 --format=esm --outfile=check-sso.mjs --log-level=warning && node check-sso.mjs",
+    "typecheck": "tsc --noEmit",
     "start": "node main.mjs"
   },
   "dependencies": {

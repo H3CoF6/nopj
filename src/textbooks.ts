@@ -1,6 +1,7 @@
 import { parseExpression } from "@babel/parser";
 import { CourseError, loadTextbooks, readPage, textbookIndex, textbookQuestionnaire, type TextbookList } from "./courses.ts";
-import type { HttpsSession } from "./https-session.ts";
+import { describeError, writeDebugLog } from "./debug-log.ts";
+import type { HttpsResponse, HttpsSession } from "./https-session.ts";
 import { eams, setChallengeCookie } from "./login.ts";
 
 const finishAnswer = new URL("evaluate!finishAnswer.action", eams);
@@ -120,22 +121,48 @@ export async function submitTextbooks(
     }
     progress(`正在提交教材评教 · ${book.title}`);
     const previousCount = completedCount(list, book.row);
+    let lastResponse: HttpsResponse | undefined;
+    let attempt = 0;
+    writeDebugLog("textbook-submit-start", {
+      id: book.id, title: book.title, previousCount, answers: book.answers.length,
+      formKeys: [...book.form.keys()].filter(key => !key.startsWith("result1_")),
+    });
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(40_000)]);
-      const send = () => session.read(finishAnswer, deadline, book.url, { ajax: true, form: book.form });
+      const send = async () => {
+        attempt += 1;
+        const result = await session.read(finishAnswer, deadline, book.url, { ajax: true, form: book.form });
+        lastResponse = result;
+        writeDebugLog("textbook-submit-response", {
+          id: book.id, title: book.title, attempt, status: result.status,
+          location: result.headers.location, challenge: result.body.includes("$_ts.nsd"),
+          bodyLength: result.body.length,
+          bodyHead: result.body.toString("utf8").slice(0, 500),
+        });
+        return result;
+      };
       let response = await send();
-      for (let attempt = 1; attempt <= 3 && response.status === 202 && response.body.includes("$_ts.nsd"); attempt++) {
+      for (let retry = 1; retry <= 3 && response.status === 202 && response.body.includes("$_ts.nsd"); retry++) {
         // Reconcile the one-time submission before retrying an intercepted request.
         const current = await loadTextbooks(session, deadline, list.url, book.url, list.semester);
-        if (!current.books.some(entry => entry.evaluationId === book.id && sameBook(entry.row, book.row)) ||
-            completedCount(current, book.row) !== previousCount) {
+        const currentCount = completedCount(current, book.row);
+        const stillPending = current.books.some(entry => entry.evaluationId === book.id && sameBook(entry.row, book.row));
+        writeDebugLog("textbook-submit-reconcile", {
+          id: book.id, title: book.title, retry, previousCount, currentCount, stillPending,
+          books: current.books.map(entry => ({ row: entry.row, evaluationId: entry.evaluationId })),
+        });
+        if (!stillPending || currentCount !== previousCount) {
           throw new Error("Textbook state changed after interception");
         }
         for (let solve = 1; ; solve++) {
           try {
             await setChallengeCookie(session, response, deadline);
+            writeDebugLog("textbook-challenge-solved", { id: book.id, title: book.title, retry, solve });
             break;
           } catch (error) {
+            writeDebugLog("textbook-challenge-error", {
+              id: book.id, title: book.title, retry, solve, deadlineAborted: deadline.aborted, ...describeError(error),
+            });
             deadline.throwIfAborted();
             if (solve === 3) throw error;
           }
@@ -147,15 +174,32 @@ export async function submitTextbooks(
       if (response.status !== 302 || next?.origin !== eams.origin || next.pathname !== textbookIndex.pathname ||
           next.username || next.password || next.hash || next.searchParams.getAll("semester.id").length !== 1 ||
           next.searchParams.get("semester.id") !== list.semester) {
+        writeDebugLog("textbook-submit-unexpected", {
+          id: book.id, title: book.title, status: response.status, location,
+          next: next?.href, expectedOrigin: eams.origin, expectedPath: textbookIndex.pathname, semester: list.semester,
+          body: response.body.toString("utf8").slice(0, 3000),
+        });
         throw new Error(`Unexpected textbook submit response (HTTP ${response.status})`);
       }
       const updated = await loadTextbooks(session, deadline, next, book.url, list.semester);
-      if (updated.books.some(entry => entry.evaluationId === book.id) ||
-          completedCount(updated, book.row) !== previousCount + 1) {
+      const updatedCount = completedCount(updated, book.row);
+      const stillPresent = updated.books.some(entry => entry.evaluationId === book.id);
+      writeDebugLog("textbook-submit-verify", {
+        id: book.id, title: book.title, previousCount, updatedCount, stillPresent,
+        expectedCount: previousCount + 1,
+        books: updated.books.map(entry => ({ row: entry.row, evaluationId: entry.evaluationId })),
+      });
+      if (stillPresent || updatedCount !== previousCount + 1) {
         throw new Error("Textbook was not marked complete");
       }
       list = updated;
     } catch (error) {
+      writeDebugLog("textbook-submit-error", {
+        id: book.id, title: book.title, previousCount, attempt,
+        lastStatus: lastResponse?.status, lastLocation: lastResponse?.headers.location,
+        lastBody: lastResponse?.body.toString("utf8").slice(0, 3000),
+        ...describeError(error),
+      });
       throw new CourseError(`无法确认《${book.title}》的提交结果。请先重新读取教材清单，核对后再继续。`, { cause: error });
     }
     completed(book.title);

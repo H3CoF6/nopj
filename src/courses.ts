@@ -257,7 +257,9 @@ export async function loadTextbooks(
     entry.attr("method")?.toLowerCase() === "post" && typeof student === "string" && /^\d+$/.test(student) && entryIndex === "0"
     ? new URLSearchParams({ "std.id": student, "semester.id": semester, index: entryIndex })
     : undefined;
-  return { headings: textbookHeadings, books, semester, url, teacherEntry };
+  const listUrl = new URL(url);
+  listUrl.searchParams.set("semester.id", semester);
+  return { headings: textbookHeadings, books, semester, url: listUrl, teacherEntry };
 }
 
 export async function readPage(
